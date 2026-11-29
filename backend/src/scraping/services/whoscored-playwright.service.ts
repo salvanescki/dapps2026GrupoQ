@@ -26,27 +26,22 @@ import {
   ScrapingConfig,
   getScrapingConfig,
 } from '../../config/scraping.config';
-import { MetricasEstadisticasJugador } from '../domain/estadistica-jugador.entity';
+import {
+  MetricasEstadisticasJugador,
+} from '../domain/estadistica-jugador.entity';
 import {
   sanitizarTexto,
   sanitizarUrlProxy,
 } from '../../observability/utils/audit-sanitizer.util';
+import {
+  EquipoWhoScoredDescubierto,
+  EstructuraCompeticionWhoScored,
+} from './whoscored-playwright.types';
 
-export interface EquipoWhoScoredDescubierto {
-  whoScoredTeamId: string;
-  nombre: string;
-  url: string;
-}
-
-export interface EstructuraCompeticionWhoScored {
-  tournamentId: number;
-  seasonId: number;
-  stageId: number;
-  competencia: string;
-  etapa: string;
-  temporadaEtiqueta?: string;
-  equipos: EquipoWhoScoredDescubierto[];
-}
+export type {
+  EquipoWhoScoredDescubierto,
+  EstructuraCompeticionWhoScored,
+} from './whoscored-playwright.types';
 
 export interface IncidenciaScraping {
   tipo: string;
