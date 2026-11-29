@@ -21,10 +21,11 @@
     "test:integration:cov": "jest --config ./test/jest-integration.json --runInBand --coverage",
     "test:e2e": "jest --config ./test/jest-e2e.json --runInBand",
     "test:e2e:cov": "jest --config ./test/jest-e2e.json --runInBand --coverage",
-    "test:all": "npm run test:unit && npm run test:integration && npm run test:e2e",
+    "test:all": "npm run test:arch && npm run test:unit && npm run test:integration && npm run test:e2e",
     "playwright:install": "playwright install chromium --with-deps",
     "scraper:run": "npm run build && node dist/run-scraper.js",
-    "sync:run": "npm run build && node dist/run-sync-players.js"
+    "sync:run": "npm run build && node dist/run-sync-players.js",
+    "test:arch": "depcruise src --config .dependency-cruiser.cjs"
   },
   "dependencies": {
     "@nestjs/common": "^11.2.5",
@@ -68,6 +69,7 @@
     "@types/node": "^20.11.24",
     "@types/passport-jwt": "^4.0.1",
     "@types/supertest": "^6.0.2",
+    "dependency-cruiser": "^16.10.4",
     "jest": "^30.5.2",
     "pino-pretty": "^13.2.0",
     "source-map-support": "^0.5.21",

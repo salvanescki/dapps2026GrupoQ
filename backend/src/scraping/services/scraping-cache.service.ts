@@ -5,7 +5,7 @@ import { AppMetricsService } from '../../observability/services/app-metrics.serv
 import {
   EstructuraCompeticionWhoScored,
   EquipoWhoScoredDescubierto,
-} from './whoscored-playwright.service';
+} from './whoscored-playwright.types';
 
 @Injectable()
 export class ScrapingCacheService extends BaseRedisCacheService {
