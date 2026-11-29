@@ -14,12 +14,16 @@ export interface ICotizacionRepository {
   guardar(cotizacion: Cotizacion, transactionalEntityManager?: EntityManager): Promise<void>;
   guardarMuchos(cotizaciones: Cotizacion[], transactionalEntityManager?: EntityManager): Promise<void>;
   obtenerUltimaCotizacion(jugadorId: string): Promise<Cotizacion | null>;
-  obtenerUltimasPorJugadores(jugadorIds: string[]): Promise<Map<string, Cotizacion>>;
+  obtenerUltimasPorJugadores(
+    jugadorIds: string[],
+    estrategiaId?: EstrategiaId,
+  ): Promise<Map<string, Cotizacion>>;
   obtenerHistorial(jugadorId: string, limite?: number): Promise<Cotizacion[]>;
   obtenerVariacion(jugadorId: string): Promise<VariacionCotizacion | null>;
 
   /**
    * NUEVO MÉTODO: Obtiene las variaciones porcentuales de cotización para una lista de jugadores en una única consulta SQL.
+   * Delega el cálculo y redondeo en `Cotizacion.calcularVariacionPorcentual`.
    * @param jugadorIds Lista de identificadores de futbolistas.
    * @returns Map asociativo donde la clave es el jugadorId y el valor es la variación porcentual redondeada a 2 decimales.
    */
@@ -56,21 +60,31 @@ LEFT JOIN (SELECT jugador_id, valor FROM ranked WHERE rn = 2) c2
   ON c1.jugador_id = c2.jugador_id;
 ```
 
-### 2.2 Algoritmo de Cálculo y Redondeo
+### 2.2 Algoritmo de Cálculo y Redondeo (Delegado al Dominio)
 
-Para cada fila devuelta por la consulta:
+Para evitar reglas de negocio y duplicación en la capa Data Access (Principios I y II de la Constitución), la fórmula reside en `Cotizacion.calcularVariacionPorcentual` (`backend/src/domain/cotizacion.entity.ts`) y es invocada tanto por `obtenerVariacion` como por `obtenerVariacionesPorJugadores`:
+
 ```typescript
-const valorActual = Number(row.valorActual);
-const valorPrevio = row.valorPrevio != null ? Number(row.valorPrevio) : null;
-let variacionPorcentual = 0.0;
-
-if (valorPrevio !== null && valorPrevio > 0) {
+// En backend/src/domain/cotizacion.entity.ts:
+public static calcularVariacionPorcentual(
+  valorActual: number,
+  valorPrevio: number | null,
+): number {
+  if (valorPrevio === null || valorPrevio <= 0) {
+    return 0.0;
+  }
   const diff = valorActual - valorPrevio;
   const variacion = (diff / valorPrevio) * 100;
-  variacionPorcentual = Math.round((variacion + Number.EPSILON) * 100) / 100;
+  return Math.round((variacion + Number.EPSILON) * 100) / 100;
 }
 
-resultado.set(row.jugadorId, variacionPorcentual);
+// En CotizacionTypeOrmRepository.obtenerVariacionesPorJugadores:
+const valorActual = Number(row.valorActual);
+const valorPrevio = row.valorPrevio != null ? Number(row.valorPrevio) : null;
+resultado.set(
+  row.jugadorId,
+  Cotizacion.calcularVariacionPorcentual(valorActual, valorPrevio),
+);
 ```
 
 ### 2.3 Casos Borde y Equivalencias con `obtenerVariacion`:

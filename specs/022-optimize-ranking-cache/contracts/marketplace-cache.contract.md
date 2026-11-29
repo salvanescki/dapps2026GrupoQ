@@ -45,13 +45,18 @@ export class MarketplaceCacheService extends BaseRedisCacheService {
 Se incorporan métodos para exclusión mutua distribuida y protección contra Cache Stampede:
 
 ```typescript
+export type ResultadoAdquisicionLock =
+  | { estado: 'ADQUIRIDO'; token: string }
+  | { estado: 'OCUPADO' }
+  | { estado: 'NO_DISPONIBLE' };
+
 export class MarketplaceCacheService extends BaseRedisCacheService {
   /**
    * Intenta adquirir un lock atómico de recálculo en Redis usando SET key token NX PX ttlMs.
    * Clave generada: marketplace:ranking-lock:{clave}.
    * @param clave Categoría o posición (ej: 'TODOS', 'Delantero').
    * @param ttlMs Tiempo de vida en milisegundos (por defecto 3000 ms).
-   * @returns Token aleatorio único (string) si el lock fue adquirido, o null si ya estaba ocupado o Redis falló.
+   * @returns Token aleatorio único (string) si el lock fue adquirido, o null si estaba ocupado o Redis no estuvo disponible.
    */
   public async adquirirLockRanking(
     clave: string,
@@ -60,7 +65,7 @@ export class MarketplaceCacheService extends BaseRedisCacheService {
 
   /**
    * Libera de forma segura el lock en Redis solo si el valor coincide con el token recibido.
-   * Utiliza borrado seguro garantizando que nunca arroja excepción al invocador.
+   * Utiliza script Lua atómico (`eval`) con fallback seguro garantizando que nunca arroja excepción al invocador.
    * @param clave Categoría o posición.
    * @param token Token único retornado en la adquisición.
    */
@@ -70,12 +75,13 @@ export class MarketplaceCacheService extends BaseRedisCacheService {
   ): Promise<void>;
 
   /**
-   * Realiza polling corto sobre la caché de ranking esperando que otra solicitud termine de poblarla.
-   * Reintenta cada intervaloMs (por defecto 50 ms) hasta un máximo de maxEsperaMs (por defecto 1500 ms).
+   * Realiza polling corto directo sobre `redisClient.get` esperando que otra solicitud termine de poblar la caché.
+   * Reintenta cada intervaloMs (por defecto 50 ms) hasta un máximo de maxEsperaMs (por defecto 1500 ms),
+   * sin registrar métricas `miss` repetidas por cada iteración de sondeo.
    * @param clave Categoría o posición.
    * @param maxEsperaMs Tiempo máximo de espera en milisegundos.
    * @param intervaloMs Intervalo de pausa entre reintentos.
-   * @returns Datos deserializados si aparecieron en caché, o null si expiró el tiempo de espera.
+   * @returns Datos deserializados si aparecieron en caché, o null si expiró el tiempo de espera o falló Redis.
    */
   public async esperarRanking<T>(
     clave: string,
@@ -84,11 +90,13 @@ export class MarketplaceCacheService extends BaseRedisCacheService {
   ): Promise<T | null>;
 
   /**
-   * Orquestador de lectura y cómputo con protección anti-estampida:
-   * 1. Consulta la caché. Si hay hit, retorna el dato.
-   * 2. Si hay miss, intenta adquirir lock atómico.
-   * 3. Si adquiere el lock: evalúa caché de nuevo, invoca calcularFn(), persiste resultado y libera lock en finally.
-   * 4. Si no adquiere el lock: espera activamente a que aparezca en caché. Si expira o falla, ejecuta calcularFn() como fallback.
+   * Orquestador de lectura y cómputo con protección anti-estampida y degradación inmediata:
+   * 1. Consulta la caché (`obtenerRanking`). Si hay hit, retorna el dato.
+   * 2. Si hay miss, intenta adquirir lock discriminando `ADQUIRIDO`, `OCUPADO` o `NO_DISPONIBLE`.
+   * 3. Si `NO_DISPONIBLE` (`redisClient === null`, método `set` ausente, error de conexión o timeout):
+   *    registra `recordCacheFallback('marketplace')` e invoca `calcularFn()` inmediatamente sin esperar 1500 ms.
+   * 4. Si `ADQUIRIDO`: evalúa caché de nuevo (double-check), invoca `calcularFn()`, persiste solo si el arreglo no está vacío y libera lock en `finally`.
+   * 5. Si `OCUPADO`: ejecuta `esperarRanking()`. Si aparece dato, retorna y registra `hit`; si vence el timeout, ejecuta `calcularFn()` como fallback.
    */
   public async obtenerOCalcularRanking<T>(
     clave: string,
@@ -103,5 +111,5 @@ export class MarketplaceCacheService extends BaseRedisCacheService {
 ## 3. Garantías de Resiliencia y Stateless
 
 1. **Liberación en Finally**: El lock siempre se libera en el bloque `finally` del proceso que lo adquirió.
-2. **Degradación Controlada**: Si `redisClient` es nulo o falla la conexión, la adquisición retorna `null` y `obtenerOCalcularRanking` invoca directamente `calcularFn()`, asegurando que el backend nunca arroje un error 500 por incidentes de caché.
+2. **Degradación Controlada y Timeouts**: `BaseRedisCacheService` configura `commandTimeout` acotado (ej. `150 ms`) para que comandos lentos no bloqueen el hilo. Ante `redisClient === null`, método `.set` ausente, timeout o falla de conexión (`NO_DISPONIBLE`), `obtenerOCalcularRanking` ejecuta `calcularFn()` de inmediato sin espera de `1500 ms`, garantizando respuestas `< 200 ms` y sin errores 500.
 3. **Backend Stateless**: Ningún estado de bloqueo, promesa compartida o semáforo se almacena en memoria de Node.js. Toda la sincronización se delega en Redis mediante claves efímeras con TTL.

@@ -57,9 +57,10 @@ A continuación se documentan las decisiones de arquitectura, algoritmos y patro
     - `estrategiaId`: identificador de la estrategia ('GLOBAL' | 'POSICIONAL')
     - `estrategiaVersion`: versión de la estrategia ('GLOBAL_v1' | 'POSICIONAL_v1')
   - Tras obtener el top N (ya sea recuperado de la caché o calculado en frío y recortado por `limite`), `QuotesService` hidrata `tokensDisponibles` en vivo únicamente para los `jugadorIds` de ese top N.
-  - Se optimizan las dos consultas de inventario para filtrar estrictamente por los jugadores del recorte:
-    1. Balances del ADMIN: `SELECT jugador_id, cantidad_disponible FROM balances_tokens WHERE usuario_id = $1 AND jugador_id = ANY($2)`
-    2. Órdenes de venta activas (secundarias): `SELECT jugador_id, COALESCE(SUM(cantidad_restante), 0) AS total_secundario FROM ordenes WHERE tipo = 'VENTA' AND estado IN ('PENDIENTE', 'PARCIAL') AND jugador_id = ANY($1) GROUP BY jugador_id`
+  - Se encapsulan las dos consultas filtradas en la capa Data Access detrás de interfaces del dominio (Principio I):
+    1. `IBalanceTokenRepository.obtenerBalancesDisponiblesPorJugadores(usuarioId, jugadorIds)` en `BalanceTokenTypeOrmRepository`: `SELECT jugador_id, cantidad_disponible FROM balances_tokens WHERE usuario_id = $1 AND jugador_id = ANY($2)`
+    2. `IOrdenRepository.obtenerTotalesVentaSecundariaPorJugadores(jugadorIds)` en `OrdenTypeOrmRepository`: `SELECT jugador_id, COALESCE(SUM(cantidad_restante), 0) AS total_secundario FROM ordenes WHERE tipo = 'VENTA' AND estado IN ('PENDIENTE', 'PARCIAL') AND jugador_id = ANY($1) GROUP BY jugador_id`
+  - Ambos repositorios se inyectan en `QuotesService` mediante `@Optional() @Inject(...)` al final del constructor (cableados en `MarketplaceModule`), manteniendo compatibilidad con invocaciones manuales previas en tests preexistentes y degradando `tokensDisponibles` a `0` con log `WARN` si ocurriese un fallo transitorio de consulta de liquidez.
   - Se eliminan las dos llamadas a `this.cacheService.invalidarRanking()` presentes en `oms.service.ts` (en `ejecutarCompraPrimaria` y en `ejecutarCompraSecundaria`).
 - **Rationale**:
   - Las transacciones de compra y venta en el OMS modifican únicamente balances y órdenes activas; no alteran cotizaciones, scores, variaciones ni el orden relativo del ranking.
@@ -99,20 +100,23 @@ A continuación se documentan las decisiones de arquitectura, algoritmos y patro
     LEFT JOIN (SELECT jugador_id, valor FROM ranked WHERE rn = 2) c2
       ON c1.jugador_id = c2.jugador_id;
     ```
-  - Mapear el resultado en un `Map<string, number>` aplicando exactamente la misma fórmula y precisión de `obtenerVariacion`:
+  - Extraer la fórmula única de cálculo y redondeo al Model (`Cotizacion.calcularVariacionPorcentual(valorActual, valorPrevio)` en `backend/src/domain/cotizacion.entity.ts`) para cumplir estrictamente los Principios I y II de la Constitución y eliminar duplicación entre `obtenerVariacion` y `obtenerVariacionesPorJugadores`:
     ```typescript
-    const valorActual = Number(row.valorActual);
-    const valorPrevio = row.valorPrevio != null ? Number(row.valorPrevio) : null;
-    let variacionPorcentual = 0.0;
-    if (valorPrevio !== null && valorPrevio > 0) {
+    // En Cotizacion (domain/cotizacion.entity.ts):
+    public static calcularVariacionPorcentual(
+      valorActual: number,
+      valorPrevio: number | null,
+    ): number {
+      if (valorPrevio === null || valorPrevio <= 0) return 0.0;
       const diff = valorActual - valorPrevio;
       const variacion = (diff / valorPrevio) * 100;
-      variacionPorcentual = Math.round((variacion + Number.EPSILON) * 100) / 100;
+      return Math.round((variacion + Number.EPSILON) * 100) / 100;
     }
     ```
   - Si un jugador tiene solo 1 cotización registrada, `valorPrevio` es `null` y su variación es `0.0`.
-  - El método preexistente `obtenerVariacion(jugadorId: string)` se mantiene intacto e inalterado para preservar la suite de integración preexistente (`marketplace-repositories.spec.ts`).
-  - En `QuotesService.obtenerRanking`, se reemplaza el bucle `Promise.all` con N consultas individuales por una única llamada a `obtenerVariacionesPorJugadores`.
+  - Además, incorporar el parámetro opcional `estrategiaId?: EstrategiaId` en `obtenerUltimasPorJugadores(jugadorIds, estrategiaId?)` para que `QuotesService.calcularTop100Base` consulte exclusivamente cotizaciones de la estrategia activa vigente sin alterar el comportamiento de llamadores previos (`EquipoSemanalService`).
+  - El método preexistente `obtenerVariacion(jugadorId: string)` conserva intacta su firma pública reutilizando el helper de `Cotizacion`, preservando la suite preexistente (`marketplace-repositories.spec.ts`).
+  - En `QuotesService.obtenerRanking`, se reemplaza el bucle `Promise.all` con N consultas individuales por una única llamada a `obtenerVariacionesPorJugadores` sobre los `jugadorIds` del top 100 ordenado.
 - **Rationale**:
   - Reduce la cantidad de consultas de variaciones de $N$ a exactamente 1, independientemente de la cantidad de jugadores evaluados.
   - El uso de índices existentes en `cotizaciones (jugador_id, fecha_cotizacion DESC)` hace que el CTE ejecute una búsqueda de índice extremadamente rápida en PostgreSQL.
@@ -133,20 +137,21 @@ A continuación se documentan las decisiones de arquitectura, algoritmos y patro
     - `liberarLockRanking(posicion: string, token: string): Promise<void>`
     - `esperarRanking<T>(posicion: string, maxEsperaMs?: number, intervaloMs?: number): Promise<T | null>`
     - `obtenerOCalcularRanking<T>(posicion: string, calcularFn: () => Promise<T>, ttlSegundos?: number): Promise<T>`
-  - Flujo de orquestación en `obtenerOCalcularRanking`:
+  - Flujo de orquestación en `obtenerOCalcularRanking` diferenciando contención (`OCUPADO`) de falla/indisponibilidad (`NO_DISPONIBLE`):
     1. Intento de lectura de caché (`obtenerRanking`). Si hay *hit*, retornar de inmediato.
-    2. Si hay *miss*, intentar adquirir lock atómico (`adquirirLockRanking`).
-    3. Si se adquiere el lock:
+    2. Si hay *miss*, intentar adquirir lock atómico diferenciando 3 resultados internos (`ADQUIRIDO`, `OCUPADO`, `NO_DISPONIBLE`), exponiendo también `adquirirLockRanking` para compatibilidad contractual.
+    3. Si el resultado es `NO_DISPONIBLE` (`redisClient === null`, método `.set` ausente como en mocks parciales de tests previos, error de conexión o `commandTimeout` acotado): registrar `recordCacheFallback('marketplace')` e invocar `calcularFn()` inmediatamente sin esperar `1500 ms`.
+    4. Si el resultado es `ADQUIRIDO`:
        - Doble comprobación de caché (*double-checked locking*).
        - Invocar `calcularFn()`.
-       - Persistir en caché mediante `guardarRanking`.
-       - En bloque `finally`, invocar `liberarLockRanking` garantizando que el lock siempre se libera.
-    4. Si NO se adquiere el lock (otra solicitud está recalculando):
-       - Esperar activamente con reintentos cortos (polling cada 50 ms hasta un máximo de 1500 ms) a que la otra solicitud finalice y pueble el caché (`esperarRanking`).
-       - Si aparece el resultado en caché dentro de la ventana de espera, retornarlo.
-       - Si vence el tiempo de espera o si Redis falla, proceder a ejecutar `calcularFn()` directamente como fallback sin lanzar error al cliente.
-    5. **Degradación controlada**: Si Redis está desconectado o arroja errores, el sistema omite el lock, ejecuta el cómputo sobre la base de datos relacional y responde con éxito.
-    6. **Backend Stateless**: No se utilizan `Map` en memoria, variables globales ni estado persistente entre peticiones en el proceso de Node.js. Toda la sincronización se realiza en Redis.
+       - Persistir en caché mediante `guardarRanking` únicamente si el resultado no es un arreglo vacío.
+       - En bloque `finally`, invocar `liberarLockRanking` con script Lua atómico (y fallback seguro sin lanzar excepciones).
+    5. Si el resultado es `OCUPADO` (otra solicitud está recalculando):
+       - Esperar activamente con reintentos cortos (`esperarRanking` leyendo `redisClient.get` directamente cada 50 ms hasta un máximo de 1500 ms, sin registrar falsos `miss` en Prometheus en cada tick).
+       - Si aparece el resultado en caché dentro de la ventana de espera, retornarlo registrando `hit`.
+       - Si vence el tiempo de espera, proceder a ejecutar `calcularFn()` directamente como fallback sin lanzar error al cliente.
+    6. **Degradación controlada ante timeouts**: `BaseRedisCacheService` configura `commandTimeout` acotado (ej. `150 ms`) para garantizar que comandos colgados degraden dentro del presupuesto de `< 200 ms`.
+    7. **Backend Stateless**: No se utilizan `Map` en memoria, variables globales ni estado persistente entre peticiones en el proceso de Node.js. Toda la sincronización se realiza en Redis.
 - **Rationale**:
   - Bajo una ráfaga simultánea de 50 peticiones concurrentes con caché fría, exactamente 1 solicitud toma el lock y calcula contra la base de datos, mientras las otras 49 esperan y leen el resultado recién cacheado.
   - La liberación en `finally` y el TTL corto de 3 segundos garantizan que si un proceso falla o se reinicia durante el cálculo, el sistema se autorrecupera rápidamente.
@@ -161,19 +166,21 @@ A continuación se documentan las decisiones de arquitectura, algoritmos y patro
 - **Decisión**:
   - Respetar de forma irrestricta la **Inmutabilidad de Tests Preexistentes** (Principio Constitucional IV): ninguna prueba existente en `backend/test/` será alterada ni eliminada.
   - **Nuevos Tests de Integración (`backend/test/integration/marketplace/quotes-ranking-cache.spec.ts`)**:
-    - Ejecución sobre PostgreSQL real mediante Testcontainers (`MarketplaceTestDatabaseHelper`).
+    - Ejecución sobre PostgreSQL (`MarketplaceTestDatabaseHelper`) y Redis (`GenericContainer('redis:7-alpine')` vía `testcontainers`) reales.
     - Escenario 1: Ranking cacheado por posición y validación del recorte dinámico según `limite` (ej. 5, 10, 20) sobre la misma entrada.
-    - Escenario 2: Creación de órdenes de compra primarias y secundarias y verificación de que `tokensDisponibles` refleja la nueva liquidez en vivo mientras cotización, score y variación se sirven desde la caché sin invalidarla.
+    - Escenario 2: Creación de órdenes de compra primarias y secundarias y verificación de que `tokensDisponibles` refleja la nueva liquidez en vivo mientras cotización, score y variación se sirven desde la caché sin invalidarla (incluyendo degradación a `0` ante fallo transitorio de liquidez).
     - Escenario 3: Equivalencia de resultados entre `obtenerVariacionesPorJugadores` y `obtenerVariacion`.
     - Escenario 4: Verificación de que la obtención de variaciones para múltiples jugadores ejecuta exactamente 1 consulta SQL.
     - Escenario 5: Criterios deterministas de ordenamiento y desempate (cotización DESC, score DESC, nombre ASC).
-    - Escenario 6: Degradación controlada cuando Redis está caído o inaccesible (retorno íntegro desde BD).
-  - **Nuevos Tests Unitarios (`backend/test/unit/services/marketplace-cache.service.spec.ts`)**:
-    - Prueba 1: Lock adquirido exitosamente cuando la clave no existe.
-    - Prueba 2: Lock ocupado con reintentos de espera que recuperan el dato cuando el lock se libera y el caché se puebla.
-    - Prueba 3: Lock vencido (timeout de espera) que degrada a cómputo directo.
-    - Prueba 4: Manejo de errores de conexión y operaciones de Redis con degradación controlada sin arrojar excepciones.
-    - Prueba 5: Garantía de liberación del lock en bloque `finally`.
+    - Escenario 6: Degradación controlada cuando Redis está caído o inaccesible (retorno íntegro desde BD) y recuperación automática al restablecerse.
+  - **Nuevos Tests Unitarios (`backend/test/unit/services/marketplace-cache-single-flight.spec.ts` y `backend/test/unit/domain/cotizacion-variacion.spec.ts`)**:
+    - `cotizacion-variacion.spec.ts`: Reglas puras de `Cotizacion.calcularVariacionPorcentual` (variación positiva, negativa, `valorPrevio = null`, `valorPrevio <= 0`, redondeo).
+    - `marketplace-cache-single-flight.spec.ts`:
+      - Prueba 1: Lock adquirido exitosamente cuando la clave no existe.
+      - Prueba 2: Lock ocupado (`OCUPADO`) con reintentos de espera que recuperan el dato cuando el lock se libera y el caché se puebla.
+      - Prueba 3: Lock vencido (timeout de espera) que degrada a cómputo directo.
+      - Prueba 4: Estado `NO_DISPONIBLE` (`redisClient = null`, método `.set` ausente, error de conexión o comando lento por timeout) que degrada de inmediato sin esperar 1500 ms y sin arrojar excepciones.
+      - Prueba 5: Garantía de liberación del lock en bloque `finally`.
   - Asegurar cobertura >= 80% en líneas y branches para todo el código nuevo.
 - **Rationale**:
   - Cumple estrictamente con los Principios III, IV y VI de la Constitución.

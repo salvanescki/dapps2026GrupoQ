@@ -18,7 +18,7 @@ para visualizar de forma inmediata las mejores opciones de inversión sin demora
 
 **Why this priority**: Es la ruta de mayor tráfico del marketplace y el núcleo de la experiencia de usuario. Mantener una única entrada de almacenamiento en caché por posición con el top 100 y recortar según el límite solicitado maximiza la tasa de aciertos y elimina la fragmentación innecesaria del almacenamiento temporal.
 
-**Independent Test**: Puede probarse de forma independiente realizando consultas consecutivas con diferentes límites (ejemplo: primero límite 10 y luego límite 20 para la misma posición) y verificando que la segunda consulta reutiliza el top precalculado sin disparar una nueva computación integral, entregando el recorte exacto en tiempo sub-milisegundo.
+**Independent Test**: Puede probarse de forma independiente realizando consultas consecutivas con diferentes límites (ejemplo: primero límite 10 y luego límite 20 para la misma posición) y verificando que la segunda consulta reutiliza el top precalculado sin disparar una nueva computación integral, ejecutando el recorte en memoria en tiempo sub-milisegundo y entregando la respuesta HTTP dentro del presupuesto p95 (< 25 ms).
 
 **Acceptance Scenarios**:
 
@@ -76,7 +76,7 @@ para que la cartelera refleje siempre las valoraciones de la estrategia vigente 
 
 **Acceptance Scenarios**:
 
-1. **Given** un ranking cacheado bajo una estrategia de cotización activa, **When** el administrador cambia la estrategia activa del sistema, **Then** las entradas cacheadas del ranking se invalidan automáticamente y la próxima consulta genera el ranking utilizando la nueva estrategia.
+1. **Given** un ranking cacheado bajo una estrategia de cotización activa, **When** el administrador cambia la estrategia activa del sistema, **Then** las entradas cacheadas del ranking se invalidan automáticamente y la próxima consulta genera el ranking filtrando las cotizaciones de la nueva estrategia vigente (retornando `[]` sin cachear listas vacías si aún no se ha ejecutado el recálculo oficial para esa estrategia).
 2. **Given** un ciclo programado de recálculo de cotizaciones de mercado, **When** el recálculo concluye y publica nuevos valores de score y cotización, **Then** la caché de ranking se invalida para reflejar los nuevos precios y variaciones actualizadas.
 3. **Given** un flujo continuo de transacciones comerciales (órdenes de compra primaria, compras secundarias y publicación de ventas), **When** estas órdenes se ejecutan con éxito, **Then** la estructura de ranking cacheada no es invalidada.
 
@@ -101,22 +101,22 @@ para que la experiencia de usuario y las operaciones comerciales de la plataform
 
 ### Edge Cases
 
-- **Caché fría o recién invalidada con ráfaga extrema de consultas concurrentes**: El mecanismo de sincronización debe evitar el efecto estampida (cache stampede), garantizando que solo una ejecución proceda y que las demás esperen con un límite de tiempo razonable (timeout) antes de aplicar fallback ordenado.
-- **Límites de consulta fuera de rango o extremos**: Si el cliente solicita un límite negativo o cero, el sistema normaliza a 1; si solicita un límite mayor a 100, el sistema normaliza a 100 (respetando las validaciones del DTO preexistente).
+- **Caché fría o recién invalidada con ráfaga extrema de consultas concurrentes**: El mecanismo de sincronización debe evitar el efecto estampida (cache stampede), garantizando que solo una ejecución proceda (lock distribuido con TTL de 3000 ms) y que las demás esperen mediante sondeo corto (50 ms) con un límite máximo de 1500 ms antes de aplicar fallback ordenado.
+- **Límites de consulta fuera de rango o extremos**: En el endpoint HTTP (`GET /players/ranking`), `RankingQueryDto` y el `ValidationPipe` global rechazan valores de `limite` menores a 1 o mayores a 100 con código `400 Bad Request` (`FR-010`). Como defensa en profundidad para invocaciones programáticas directas al servicio (`QuotesService.obtenerRanking`), si se recibe un valor `<= 0` se normaliza a `1` y si es `> 100` se normaliza a `100`.
 - **Posición táctica sin jugadores o sin cotizaciones válidas**: Si una posición no tiene jugadores activos o ninguno posee cotización bajo la estrategia vigente, el sistema retorna un listado vacío `[]` con código HTTP 200 sin emitir errores de servidor ni almacenar estructuras vacías inconsistentes.
-- **Empates en valor de cotización y score**: Si dos o más jugadores poseen idéntica cotización y score, el sistema aplica un criterio de ordenamiento determinista (orden alfabético por nombre de jugador) asegurando que el orden del top no fluctúe entre consultas.
+- **Empates en valor de cotización y score**: Si dos o más jugadores poseen idéntica cotización y score, el sistema aplica un criterio de ordenamiento determinista (orden alfabético ascendente por nombre de jugador usando comparación Unicode estable o locale `'es'` consistente entre entornos) asegurando que el orden del top no fluctúe entre consultas.
 - **Disponibilidad de tokens en cero para todos los jugadores**: Si no existe suministro primario ni secundario para un jugador o conjunto de jugadores, el valor devuelto en `tokensDisponibles` debe ser 0 sin omitir al jugador del ranking.
-- **Falla o demora en la consulta de inventario en tiempo real**: Si la consulta de liquidez experimenta un fallo temporal durante el armado de la respuesta, el sistema debe garantizar la integridad del contrato sin retornar valores nulos o campos faltantes.
+- **Falla o demora en la consulta de inventario en tiempo real**: Si la consulta de liquidez (`tokensDisponibles`) experimenta un fallo temporal de base de datos durante el armado de la respuesta, el sistema aplica degradación controlada devolviendo `tokensDisponibles: 0` y registrando un log `WARN`, garantizando la integridad del contrato HTTP 200 sin retornar valores nulos, campos faltantes ni errores 500.
 
 ## Requirements *(mandatory)*
 
 ### Functional Requirements
 
-- **FR-001**: El sistema DEBE exponer el listado ordenado de jugadores clasificados descendentemente por el valor de su cotización actual, desempatando por score de desempeño y posteriormente por nombre alfabético ascendente, manteniendo estricta retrocompatibilidad con la firma de `GET /players/ranking`.
+- **FR-001**: El sistema DEBE exponer el listado ordenado de jugadores activos que posean cotización vigente para la estrategia activa (`config.estrategiaActivaId`), clasificados descendentemente por el valor de su cotización actual, desempatando por score de desempeño y posteriormente por nombre alfabético ascendente determinista, manteniendo estricta retrocompatibilidad con la firma de `GET /players/ranking`.
 - **FR-002**: El sistema DEBE almacenar en la capa de acceso rápido (L1 Cache) exactamente una entrada por posición táctica (`Portero`, `Defensa`, `Mediocampista`, `Delantero`) y una entrada para todas las posiciones combinadas (`TODOS`), conteniendo en cada caso el top 100 precalculado de jugadores.
-- **FR-003**: El sistema DEBE resolver los parámetros de consulta `limite` (entre 1 y 100, valor por defecto 20) aplicando un recorte en memoria sobre la entrada cacheada del top 100 correspondiente a la posición solicitada, sin generar entradas de caché separadas por cada valor de límite.
-- **FR-004**: El sistema DEBE garantizar que el atributo `tokensDisponibles` de cada jugador en la respuesta represente en todo momento la liquidez real consolidada al instante de la consulta (suma de inventario primario administrado más órdenes de venta activas en mercado secundario), incluso cuando los demás campos del ranking se sirvan desde la caché.
-- **FR-005**: El sistema DEBE mantener intactas y vigentes las entradas de caché del ranking tras la creación, ejecución, cancelación o cierre de órdenes de compra y venta en el mercado de tokens.
+- **FR-003**: El sistema DEBE validar vía `RankingQueryDto` (`400 Bad Request` en HTTP si `limite < 1` o `> 100`) y resolver los parámetros válidos de `limite` (entre 1 y 100, valor por defecto 20) aplicando un recorte en memoria sobre la entrada cacheada del top 100 correspondiente a la posición solicitada, sin generar entradas de caché separadas por cada valor de límite (manteniendo acotamiento `[1, 100]` en el servicio para llamadas internas).
+- **FR-004**: El sistema DEBE garantizar que el atributo `tokensDisponibles` de cada jugador en la respuesta represente en todo momento la liquidez real consolidada al instante de la consulta (suma de inventario primario administrado más órdenes de venta activas en mercado secundario), incluso cuando los demás campos del ranking se sirvan desde la caché, degradando a `0` con log `WARN` ante fallo transitorio en la consulta de liquidez.
+- **FR-005**: Como refuerzo operativo de `FR-006`, el sistema DEBE mantener intactas y vigentes las entradas de caché del ranking tras la creación, ejecución, cancelación o cierre de órdenes de compra y venta en el mercado de tokens.
 - **FR-006**: El sistema DEBE invalidar las entradas de caché del ranking únicamente cuando ocurra alguno de los siguientes dos eventos:
   1. Cambio o actualización de la estrategia de cotización activa del sistema.
   2. Ejecución y finalización exitosa de un proceso de recálculo oficial de cotizaciones de jugadores.
@@ -125,7 +125,7 @@ para que la experiencia de usuario y las operaciones comerciales de la plataform
 - **FR-009**: El sistema DEBE contar con un mecanismo de degradación controlada que, ante fallos de conexión, indisponibilidad o timeouts en el servicio de caché L1, recupere y ensamble los datos directamente desde la base de datos relacional, respondiendo al cliente con éxito sin interrumpir el servicio.
 - **FR-010**: El contrato de interfaz de programación (API REST), los códigos de estado HTTP, los esquemas de parámetros de entrada y el DTO de respuesta `JugadorRankingDto` DEBEN permanecer 100% inalterados.
 - **FR-011**: Todas las pruebas automatizadas existentes en la suite de pruebas del repositorio DEBEN continuar pasando satisfactoriamente sin modificación ni eliminación de tests preexistentes.
-- **FR-012**: El código nuevo DEBE respetar la arquitectura en 5 capas del proyecto (Controller, Service, Model, Data Access / Repository y Frontend), mantener el backend completamente Stateless y alcanzar una cobertura mínima de pruebas unitarias y de integración del 80% en líneas y ramas (*branches*).
+- **FR-012**: El código nuevo y modificado en el backend (alcance exclusivamente backend, preservando compatibilidad total con la capa Frontend existente dentro de la arquitectura en 5 capas: Controller, Service, Model, Data Access / Repository y Frontend) DEBE respetar dicha separación estricta, mantener el backend completamente Stateless y alcanzar una cobertura mínima de pruebas unitarias y de integración del 80% en líneas y ramas (*branches*).
 - **FR-013**: La colección de Postman del proyecto DEBE ser validada contra los contratos y esquemas OpenAPI del endpoint para asegurar paridad absoluta, registrando explícitamente dicha validación.
 - **FR-014**: Se DEBE realizar una medición empírica de rendimiento antes y después de la optimización (mediante pruebas de carga automatizadas) que registre como evidencia objetiva:
   1. Latencia percentil 95 (p95).

@@ -76,7 +76,7 @@ export interface RegistroVariacionRaw {
 ```
 
 **Mapeo de Dominio**:
-- Para cada registro:
+- Calculado exclusivamente mediante `Cotizacion.calcularVariacionPorcentual(valorActual, valorPrevio)` en `backend/src/domain/cotizacion.entity.ts`:
   - Si `valorPrevio === null` o `Number(valorPrevio) <= 0`: `variacion = 0.0`.
   - En otro caso:
     $$\text{diff} = \text{valorActual} - \text{valorPrevio}$$
@@ -96,8 +96,10 @@ Mecanismo de exclusión mutua distribuido para evitar Cache Stampede en el recá
 | **Comando de Adquisición** | `SET key token NX PX 3000` |
 | **Valor (Token)** | UUID v4 generado por el proceso cliente |
 | **TTL** | 3000 ms (auto-expiración de seguridad) |
-| **Comando de Liberación** | Script Lua o verificación atómica de token (`del`) en bloque `finally` |
-| **Reintentos de Espera** | Intervalos de 50 ms hasta un timeout máximo de 1500 ms |
+| **Comando de Liberación** | Script Lua atómico de verificación de token (`eval`) + fallback seguro en bloque `finally` |
+| **Estados de Adquisición** | `ADQUIRIDO` (ejecuta cálculo), `OCUPADO` (espera por polling), `NO_DISPONIBLE` (degradación inmediata sin polling) |
+| **Reintentos de Espera** | Sondeo directo con `redisClient.get` cada 50 ms hasta un timeout máximo de 1500 ms (solo en estado `OCUPADO`) |
+| **Timeout de Comando Redis** | Acotado (`150 ms` vía `commandTimeout` / `Promise.race`) para degradación rápida ante Redis lento |
 
 ---
 
@@ -110,9 +112,9 @@ flowchart TD
     end
 
     subgraph Service["QuotesService"]
-        CheckCache["MarketplaceCacheService.obtenerRanking('Delantero')"]
+        CheckCache["MarketplaceCacheService.obtenerOCalcularRanking('Delantero')"]
         Slice["Recorte en Memoria: slice(0, 20)"]
-        Hydrate["Consultar Balances ADMIN y Órdenes Ventas Activas<br/>WHERE jugador_id = ANY(slicedIds)"]
+        Hydrate["IBalanceTokenRepository & IOrdenRepository<br/>Filtrado por jugador_id = ANY(slicedIds)"]
         Resp["Retornar JugadorRankingDto[] con tokensDisponibles en vivo"]
     end
 
@@ -122,17 +124,19 @@ flowchart TD
     end
 
     subgraph DB["PostgreSQL (Persistencia Primaria)"]
-        Cotiz["cotizaciones (obtenerVariacionesPorJugadores con ROW_NUMBER)"]
-        Balances["balances_tokens (filtrado por ADMIN y jugador_id = ANY)"]
-        Orders["ordenes (tipo='VENTA', estado IN ('PENDIENTE','PARCIAL'))"]
+        Cotiz["cotizaciones (estrategia activa + obtenerVariacionesPorJugadores con ROW_NUMBER)"]
+        Balances["balances_tokens (repositorio filtrado por ADMIN y jugador_id = ANY)"]
+        Orders["ordenes (repositorio tipo='VENTA', estado IN ('PENDIENTE','PARCIAL'))"]
     end
 
     Req --> CheckCache
     CheckCache -- "Hit" --> Slice
     CheckCache -- "Miss" --> Lock
-    Lock -- "Lock Adquirido" --> Cotiz
-    Lock -- "Lock Ocupado" --> Wait["Esperar con reintentos 50ms"]
-    Wait --> CheckCache
+    Lock -- "ADQUIRIDO" --> Cotiz
+    Lock -- "OCUPADO" --> Wait["Polling directo 50ms (max 1500ms)"]
+    Lock -- "NO_DISPONIBLE" --> Cotiz
+    Wait -- "Hit" --> Slice
+    Wait -- "Timeout" --> Cotiz
     Cotiz --> Key
     Key --> Slice
     Slice --> Hydrate

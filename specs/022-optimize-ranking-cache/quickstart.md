@@ -22,15 +22,15 @@
 
 ## 2. Ejecución de Pruebas Automatizadas
 
-### 2.1 Pruebas Unitarias del Caché y Lock Distribuido
-Ejecuta las pruebas unitarias que validan la adquisición del lock, espera activa, expiración, degradación controlada y liberación en bloque `finally`:
+### 2.1 Pruebas Unitarias del Dominio, Caché y Lock Distribuido
+Ejecuta las pruebas unitarias nuevas que validan la variación en `Cotizacion`, la adquisición del lock, espera activa, timeout, degradación controlada y liberación en bloque `finally`:
 
 ```bash
 cd backend
-npm run test:unit -- test/unit/services/marketplace-cache.service.spec.ts
+npm run test:unit -- test/unit/domain/cotizacion-variacion.spec.ts test/unit/services/marketplace-cache-single-flight.spec.ts
 ```
 
-**Resultado esperado**: 100% de tests pasando exitosamente, cubriendo los 5 casos de lock y resiliencia.
+**Resultado esperado**: 100% de tests pasando exitosamente, cubriendo variación en dominio, los casos de lock `ADQUIRIDO`/`OCUPADO`/`NO_DISPONIBLE`, timeout acotado y resiliencia.
 
 ### 2.2 Pruebas de Integración con Testcontainers
 Ejecuta las pruebas de integración que validan el ranking cacheado, recorte por `limite`, hidratación de `tokensDisponibles` en vivo y cálculo de variaciones en lote contra PostgreSQL real:
@@ -53,7 +53,7 @@ Verifica que ningún test existente haya sido roto o degradado:
 ```bash
 cd backend
 npm run test:integration -- test/integration/marketplace/quotes.service.spec.ts
-npm run test:unit -- test/unit/services/base-redis-cache.service.spec.ts
+npm run test:unit -- test/unit/services/marketplace-cache.service.spec.ts test/unit/services/base-redis-cache.service.spec.ts test/unit/domain/cotizacion.entity.spec.ts
 ```
 
 ### 2.4 Verificación de Cobertura de Código
@@ -82,37 +82,43 @@ Para certificar los criterios de éxito cuantitativos (SC-001 a SC-007) y docume
    npm run build
    npm run start:prod
    ```
-3. Verificar que el servidor responde en `http://localhost:3000/api/v1/players/ranking`.
+3. Verificar que el servidor responde en `http://localhost:3000/players/ranking`.
+4. Confirmar que el entorno dispone de al menos 100+ jugadores activos cotizados (tras ejecutar sincronización y recálculo inicial) para que las mediciones comparativas reflejen el impacto real del patrón N+1 y del recorte en memoria.
 
 ---
 
 ### 3.2 Escenario 1: Medición de Línea Base vs. Caché Caliente
 
+#### Instrumentación reproducible de Consultas SQL por Petición
+Para medir objetivamente la cantidad de consultas SQL emitidas a PostgreSQL durante una solicitud de `GET /players/ranking`:
+- Habilitar temporalmente logging de consultas o consultar `pg_stat_statements` en PostgreSQL antes y después de una ráfaga controlada de `N` peticiones (`SELECT pg_stat_statements_reset();` antes, y `SELECT calls, LEFT(query, 80) FROM pg_stat_statements ORDER BY calls DESC;` después), dividiendo el delta de `calls` por `N` peticiones para obtener las consultas exactas por solicitud (distinguiendo queries sobre `cotizaciones` vs. hidratación de `balances_tokens` y `ordenes`).
+
 #### A. Consulta sin Caché / Caché Fría (Línea Base)
 Ejecutar una prueba de carga forzando invalidación previa para medir el rendimiento de la computación directa en base de datos:
 
 ```bash
-# Invalida caché y ejecuta 20 conexiones concurrentes durante 10 segundos
-npx autocannon -c 20 -d 10 -p 10 http://localhost:3000/api/v1/players/ranking?limite=20
+# Invalida caché (redis-cli FLUSHDB o PUT /quotes/strategy) y ejecuta 20 conexiones concurrentes durante 10 segundos
+npx autocannon -c 20 -d 10 -p 10 http://localhost:3000/players/ranking?limite=20
 ```
 
 **Métricas a registrar (Antes)**:
 - Latencia p95 (ms)
 - Requests por segundo (Throughput / RPS)
-- Consultas SQL a base de datos emitidas por request (mediante logs de TypeORM / métricas de PostgreSQL)
+- Consultas SQL a base de datos emitidas por request (delta en `pg_stat_statements` o contador de queries TypeORM)
 
 #### B. Consulta con Caché L1 Poblada (Optimizado)
 Ejecutar la misma carga sobre la caché caliente con recorte en memoria:
 
 ```bash
-# Ejecutar con caché poblada
-npx autocannon -c 50 -d 15 -p 10 http://localhost:3000/api/v1/players/ranking?limite=20
+# Precalentar caché con una petición previa y ejecutar con caché poblada
+curl -s http://localhost:3000/players/ranking?limite=20 > /dev/null
+npx autocannon -c 50 -d 15 -p 10 http://localhost:3000/players/ranking?limite=20
 ```
 
 **Métricas a registrar (Después)**:
-- Latencia p95 (esperado < 15 ms, reducción > 70%)
+- Latencia p95 (esperado < 25 ms, reducción > 70%)
 - Requests por segundo (esperado incremento > 200% / > 3x RPS)
-- Consultas SQL por request (0 consultas de cotizaciones; únicamente lectura de balances del top 20 filtrado)
+- Consultas SQL por request (0 consultas de cotizaciones; únicamente lectura filtrada de liquidez del top 20)
 
 ---
 
@@ -120,20 +126,33 @@ npx autocannon -c 50 -d 15 -p 10 http://localhost:3000/api/v1/players/ranking?li
 
 Este escenario demuestra que las transacciones comerciales continuas no invalidan la caché de ranking y que `tokensDisponibles` se actualiza de manera transparente.
 
-1. Script de carga dual (ejecutado con script Node.js o dos terminales simultáneas):
+1. Script de carga dual (dos terminales simultáneas):
    - **Terminal 1 (Tráfico de Ranking)**:
      ```bash
-     npx autocannon -c 30 -d 20 http://localhost:3000/api/v1/players/ranking?limite=10
+     npx autocannon -c 30 -d 20 http://localhost:3000/players/ranking?limite=10
      ```
-   - **Terminal 2 (Órdenes concurrentes de compra)**:
-     Ejecutar transacciones de compra mediante llamadas periódicas con `curl` o script auxiliar:
+   - **Terminal 2 (Órdenes concurrentes de compra con JWT válido)**:
      ```bash
      node -e '
-     const http = require("http");
-     // Realiza compras primarias periódicas cada 500 ms
-     setInterval(async () => {
-       // Envío de POST /orders/buy
-     }, 500);
+     const BASE = "http://localhost:3000";
+     async function main() {
+       const login = await fetch(`${BASE}/auth/login`, {
+         method: "POST",
+         headers: { "Content-Type": "application/json" },
+         body: JSON.stringify({ correo: process.env.LOAD_TEST_USER, contrasena: process.env.LOAD_TEST_PASS }),
+       }).then(r => r.json());
+       const ranking = await fetch(`${BASE}/players/ranking?limite=1`).then(r => r.json());
+       const jugadorId = ranking[0].jugadorId;
+       const timer = setInterval(async () => {
+         await fetch(`${BASE}/orders/buy`, {
+           method: "POST",
+           headers: { "Content-Type": "application/json", Authorization: `Bearer ${login.accessToken}` },
+           body: JSON.stringify({ jugadorId, cantidad: 1 }),
+         });
+       }, 500);
+       setTimeout(() => clearInterval(timer), 20000);
+     }
+     main();
      '
      ```
 

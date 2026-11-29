@@ -83,6 +83,6 @@ Emitido cuando los parámetros de consulta violan las reglas de validación (eje
 2. **Criterio de Desempate Determinista**:
    - 1º Criterio: `cotizacionActual` DESC.
    - 2º Criterio: `score` DESC.
-   - 3º Criterio: `nombre` ASC.
-3. **Caché L1 Transparente**: El cliente experimenta latencias submilisegundo en caché caliente y tiempos < 200 ms en recálculo con caché fría, sin advertir variaciones de esquema o valores nulos.
+   - 3º Criterio: `nombre` ASC (comparación alfabética determinista con locale `'es'`).
+3. **Caché L1 Transparente**: El recorte en memoria se resuelve en tiempo sub-milisegundo y la respuesta HTTP completa en caché caliente apunta a `p95 < 25 ms` (incluyendo hidratación de liquidez). En caché fría sin contención responde en `< 200 ms`; bajo contención de lock, las solicitudes concurrentes aguardan hasta un máximo de `1500 ms` antes de ejecutar fallback sin exponer errores ni campos nulos.
 4. **Disponibilidad de Inventario en Tiempo Real**: Si una orden de compra o venta se ejecuta, la siguiente consulta de `GET /players/ranking` refleja de inmediato el nuevo valor en `tokensDisponibles`, mientras que la cotización, score y variación se siguen sirviendo desde la caché L1.
