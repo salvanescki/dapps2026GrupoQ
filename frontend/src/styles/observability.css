@@ -175,10 +175,17 @@
 }
 
 .status-badge.warning,
-.status-badge.degradado {
+.status-badge.degradado,
+.status-badge.degraded {
   background: rgba(245, 158, 11, 0.15);
   border: 1px solid rgba(245, 158, 11, 0.35);
   color: var(--color-amber-300);
+}
+
+.status-badge.neutral {
+  background: rgba(148, 163, 184, 0.15);
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  color: var(--text-secondary);
 }
 
 /* Grid layout for dashboard cards */

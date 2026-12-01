@@ -1,33 +1,32 @@
-import { Test, TestingModule } from '@nestjs/testing';
 import { INestApplication } from '@nestjs/common';
 import * as request from 'supertest';
-import { ObservabilityModule } from '../../../src/observability/observability.module';
 import { AppMetricsService } from '../../../src/observability/services/app-metrics.service';
+import {
+  ContextoMetricasAuth,
+  crearContextoMetricasAuth,
+} from './metrics-auth-test.helper';
 
 describe('Prometheus Metrics Endpoint GET /metrics (Integration)', () => {
+  let ctx: ContextoMetricasAuth;
   let app: INestApplication;
   let metricsService: AppMetricsService;
 
   beforeAll(async () => {
-    const moduleFixture: TestingModule = await Test.createTestingModule({
-      imports: [ObservabilityModule],
-    }).compile();
-
-    app = moduleFixture.createNestApplication();
-    await app.init();
-
-    metricsService = moduleFixture.get<AppMetricsService>(AppMetricsService);
-  });
+    ctx = await crearContextoMetricasAuth();
+    app = ctx.app;
+    metricsService = ctx.metricsService;
+  }, 90000);
 
   afterAll(async () => {
-    if (app) {
-      await app.close();
+    if (ctx) {
+      await ctx.cerrar();
     }
   });
 
   it('debe responder HTTP 200 con Content-Type text/plain y exponer métricas de runtime y dominio', async () => {
     const response = await request(app.getHttpServer())
       .get('/metrics')
+      .set('Authorization', `Bearer ${ctx.adminToken}`)
       .expect(200);
 
     expect(response.headers['content-type']).toMatch(/text\/plain.*version=0\.0\.4/);
@@ -50,6 +49,7 @@ describe('Prometheus Metrics Endpoint GET /metrics (Integration)', () => {
 
     const response = await request(app.getHttpServer())
       .get('/metrics')
+      .set('Authorization', `Bearer ${ctx.adminToken}`)
       .expect(200);
 
     expect(response.text).toContain('marketplace_orders_total{tipo="compra",mercado="primario",estado="completada"}');

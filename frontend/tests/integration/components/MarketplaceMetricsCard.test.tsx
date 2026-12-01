@@ -64,12 +64,13 @@ describe('MarketplaceMetricsCard (US3 Integration)', () => {
   };
 
   it('renderiza tarjetas de resumen transaccional con datos monetarios, ordenes y latencia', () => {
-    render(<MarketplaceMetricsCard marketplace={mockMarketplace} />);
+    const { container } = render(<MarketplaceMetricsCard marketplace={mockMarketplace} />);
 
     expect(screen.getByText('Métricas de Trading y Marketplace')).toBeInTheDocument();
     expect(screen.getByText('$ 2.500,00')).toBeInTheDocument();
     expect(screen.getByText('18')).toBeInTheDocument();
-    expect(screen.getByText(/primario: 10/i)).toBeInTheDocument();
+    expect(container.querySelectorAll('small')).toHaveLength(0);
+    expect(screen.queryByText(/primario: 10/i)).not.toBeInTheDocument();
     expect(screen.getByText('7')).toBeInTheDocument();
     expect(screen.getByText('2')).toBeInTheDocument();
     expect(screen.getByText('0.1250 s')).toBeInTheDocument();

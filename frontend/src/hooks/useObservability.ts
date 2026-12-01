@@ -1,18 +1,24 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback, useRef, useContext } from 'react';
 import {
   IntervaloRefresco,
   EstadoConexion,
   PanelDeObservabilidadEstado,
   SondaLivenessData,
   MetricasCompletas,
+  ResumenIngestionApiResponse,
 } from '../types/observability.types';
+import { AuthContext } from '../context/AuthContext';
 import { observabilityApiClient, ObservabilityApi } from '../api/observabilityApi';
 import { parsePrometheusText } from '../utils/prometheus-parser';
-import { procesarMetricasPrometheus } from '../utils/formato-observabilidad';
+import {
+  fusionarMetricasIngestion,
+  procesarMetricasPrometheus,
+} from '../utils/formato-observabilidad';
 
 export interface UseObservabilityOptions {
   apiClient?: ObservabilityApi;
   intervaloInicial?: IntervaloRefresco;
+  tokenDeAcceso?: string | null;
 }
 
 function estaNavegadorOffline(): boolean {
@@ -64,9 +70,24 @@ export function aplicarFallbackRuntimeALiveness(
   };
 }
 
+function crearMetricasVaciasParaIngestion(
+  resumen: ResumenIngestionApiResponse
+): MetricasCompletas {
+  const base = procesarMetricasPrometheus([]);
+  return {
+    ...base,
+    ingestion: fusionarMetricasIngestion(base.ingestion, resumen),
+  };
+}
+
 export function useObservability(options?: UseObservabilityOptions) {
+  const authContext = useContext(AuthContext);
   const api = options?.apiClient || observabilityApiClient;
   const intervaloInicial = options?.intervaloInicial ?? 10000;
+  const tokenDeAcceso =
+    options?.tokenDeAcceso !== undefined
+      ? options.tokenDeAcceso
+      : (authContext?.tokenDeAcceso ?? null);
 
   const [intervaloRefresco, setIntervaloRefresco] = useState<IntervaloRefresco>(intervaloInicial);
   const [estadoConexion, setEstadoConexion] = useState<EstadoConexion>(
@@ -83,15 +104,18 @@ export function useObservability(options?: UseObservabilityOptions) {
     errorReadiness: null,
     errorLiveness: null,
     errorMetrics: null,
+    errorIngestion: null,
     readiness: null,
     liveness: null,
     metricas: null,
   });
 
   const abortControllerRef = useRef<AbortController | null>(null);
+  const solicitudIdRef = useRef(0);
+  const enCursoRef = useRef(false);
 
   const sincronizar = useCallback(
-    async (esInicial = false) => {
+    async (esInicial = false, esManual = false) => {
       if (estaNavegadorOffline()) {
         setEstadoConexion('offline');
         setEstado((prev) => ({
@@ -103,6 +127,13 @@ export function useObservability(options?: UseObservabilityOptions) {
         return;
       }
 
+      if (!esInicial && !esManual && enCursoRef.current) {
+        return;
+      }
+
+      const solicitudId = ++solicitudIdRef.current;
+      enCursoRef.current = true;
+
       abortControllerRef.current?.abort();
       abortControllerRef.current = new AbortController();
       const signal = abortControllerRef.current.signal;
@@ -113,57 +144,109 @@ export function useObservability(options?: UseObservabilityOptions) {
         actualizando: !esInicial,
       }));
 
-      const [readyResult, liveResult, metricsResult] = await Promise.allSettled([
-        api.obtenerHealthReady(signal),
-        api.obtenerHealthLive(signal),
-        api.obtenerMetrics(signal),
-      ]);
+      try {
+        const tieneResumenIngestion = typeof api.obtenerResumenIngestion === 'function';
+        const metricsPromise = tokenDeAcceso
+          ? api.obtenerMetrics(signal, tokenDeAcceso)
+          : api.obtenerMetrics(signal);
+        const ingestionPromise: Promise<ResumenIngestionApiResponse | null> = tieneResumenIngestion
+          ? api.obtenerResumenIngestion!(signal, tokenDeAcceso)
+          : Promise.resolve(null);
 
-      if (signal.aborted) return;
+        const [readyResult, liveResult, metricsResult, ingestionResult] = await Promise.allSettled([
+          api.obtenerHealthReady(signal),
+          api.obtenerHealthLive(signal),
+          metricsPromise,
+          ingestionPromise,
+        ]);
 
-      const ready = resolverResultadoSonda(readyResult, 'Error al consultar /health/ready');
-      const live = resolverResultadoSonda(liveResult, 'Error al consultar /health/live');
-      const metricsRes = resolverResultadoSonda(metricsResult, 'Error al consultar /metrics');
+        if (signal.aborted || solicitudId !== solicitudIdRef.current) {
+          return;
+        }
 
-      const metricas =
-        metricsRes.valor !== null
-          ? procesarMetricasPrometheus(parsePrometheusText(metricsRes.valor))
+        const ready = resolverResultadoSonda(readyResult, 'Error al consultar /health/ready');
+        const live = resolverResultadoSonda(liveResult, 'Error al consultar /health/live');
+        const metricsRes = resolverResultadoSonda(metricsResult, 'Error al consultar /metrics');
+        const ingestionRes = resolverResultadoSonda(
+          ingestionResult,
+          'Error al consultar /observability/ingestion'
+        );
+
+        const metricasPrometheus =
+          metricsRes.valor !== null
+            ? procesarMetricasPrometheus(parsePrometheusText(metricsRes.valor))
+            : null;
+
+        let metricasCombinadas: MetricasCompletas | null = metricasPrometheus;
+        if (ingestionRes.valor !== null) {
+          if (metricasPrometheus !== null) {
+            metricasCombinadas = {
+              ...metricasPrometheus,
+              ingestion: fusionarMetricasIngestion(
+                metricasPrometheus.ingestion,
+                ingestionRes.valor
+              ),
+            };
+          } else {
+            metricasCombinadas = crearMetricasVaciasParaIngestion(ingestionRes.valor);
+          }
+        }
+
+        const liveness = aplicarFallbackRuntimeALiveness(live.valor, metricasCombinadas);
+
+        const fallaronTodas =
+          readyResult.status === 'rejected' &&
+          liveResult.status === 'rejected' &&
+          metricsResult.status === 'rejected' &&
+          (!tieneResumenIngestion || ingestionResult.status === 'rejected');
+
+        const errorGeneral = fallaronTodas
+          ? 'No fue posible sincronizar ninguna fuente de telemetría del servidor.'
           : null;
-      const liveness = aplicarFallbackRuntimeALiveness(live.valor, metricas);
+        const fechaSincronizacion = fallaronTodas ? null : new Date();
 
-      const fallaronTodas =
-        readyResult.status === 'rejected' &&
-        liveResult.status === 'rejected' &&
-        metricsResult.status === 'rejected';
+        setEstado((prev) => {
+          let metricasFinales = metricasCombinadas ?? prev.metricas;
+          if (metricasPrometheus === null && ingestionRes.valor !== null && prev.metricas) {
+            metricasFinales = {
+              ...prev.metricas,
+              ingestion: fusionarMetricasIngestion(
+                prev.metricas.ingestion,
+                ingestionRes.valor
+              ),
+            };
+          }
 
-      const errorGeneral = fallaronTodas
-        ? 'No fue posible sincronizar ninguna fuente de telemetría del servidor.'
-        : null;
-      const fechaSincronizacion = fallaronTodas ? null : new Date();
-
-      setEstado((prev) => ({
-        ...prev,
-        cargando: false,
-        actualizando: false,
-        ultimaSincronizacion: fechaSincronizacion ?? prev.ultimaSincronizacion,
-        error: errorGeneral,
-        errorReadiness: ready.error,
-        errorLiveness: live.error,
-        errorMetrics: metricsRes.error,
-        readiness: ready.valor ?? prev.readiness,
-        liveness: liveness ?? prev.liveness,
-        metricas: metricas ?? prev.metricas,
-        estadoConexion: 'online',
-      }));
+          return {
+            ...prev,
+            cargando: false,
+            actualizando: false,
+            ultimaSincronizacion: fechaSincronizacion ?? prev.ultimaSincronizacion,
+            error: errorGeneral,
+            errorReadiness: ready.error,
+            errorLiveness: live.error,
+            errorMetrics: metricsRes.error,
+            errorIngestion: tieneResumenIngestion ? ingestionRes.error : null,
+            readiness: ready.valor ?? prev.readiness,
+            liveness: liveness ?? prev.liveness,
+            metricas: metricasFinales,
+            estadoConexion: 'online',
+          };
+        });
+      } finally {
+        if (solicitudId === solicitudIdRef.current) {
+          enCursoRef.current = false;
+        }
+      }
     },
-    [api]
+    [api, tokenDeAcceso]
   );
 
   // Escucha de eventos de red
   useEffect(() => {
     const handleOnline = () => {
       setEstadoConexion('online');
-      void sincronizar(false);
+      void sincronizar(false, true);
     };
     const handleOffline = () => {
       setEstadoConexion('offline');
@@ -181,7 +264,7 @@ export function useObservability(options?: UseObservabilityOptions) {
 
   // Ejecución inicial y polling
   useEffect(() => {
-    void sincronizar(true);
+    void sincronizar(true, false);
   }, [sincronizar]);
 
   useEffect(() => {
@@ -190,7 +273,7 @@ export function useObservability(options?: UseObservabilityOptions) {
     }
 
     const timer = setInterval(() => {
-      void sincronizar(false);
+      void sincronizar(false, false);
     }, intervaloRefresco);
 
     return () => {
@@ -204,6 +287,7 @@ export function useObservability(options?: UseObservabilityOptions) {
       if (abortControllerRef.current) {
         abortControllerRef.current.abort();
       }
+      enCursoRef.current = false;
     };
   }, []);
 
@@ -211,6 +295,6 @@ export function useObservability(options?: UseObservabilityOptions) {
     ...estado,
     intervaloRefresco,
     setIntervaloRefresco,
-    refrescar: () => sincronizar(false),
+    refrescar: () => sincronizar(false, true),
   };
 }

@@ -556,6 +556,187 @@ export class WhoScoredPlaywrightService
     }
   }
 
+  private async detectarBloqueoAntiBot(
+    page: Page,
+    statusHttp?: number | null,
+  ): Promise<{ bloqueado: boolean; motivo: string | null }> {
+    if (statusHttp === 403 || statusHttp === 503) {
+      return {
+        bloqueado: true,
+        motivo: `Respuesta HTTP ${statusHttp} detectada durante el descubrimiento de equipos`,
+      };
+    }
+
+    if (typeof page.evaluate !== 'function') {
+      return { bloqueado: false, motivo: null };
+    }
+
+    try {
+      const textoBloqueo = await page.evaluate(() => {
+        const titulo = (document.title ?? '').toLowerCase();
+        const cuerpo = (document.body?.innerText ?? '').toLowerCase();
+        const indicadores = [
+          'just a moment',
+          'security verification',
+          'access denied',
+          'attention required',
+        ];
+        return (
+          indicadores.find(
+            (ind) => titulo.includes(ind) || cuerpo.includes(ind),
+          ) ?? null
+        );
+      });
+
+      if (textoBloqueo) {
+        return {
+          bloqueado: true,
+          motivo: `Página intersticial anti-bot detectada ('${textoBloqueo}')`,
+        };
+      }
+    } catch {
+      // Si no se puede evaluar el DOM en pruebas unitarias/páginas cerradas, no asumir bloqueo
+    }
+
+    return { bloqueado: false, motivo: null };
+  }
+
+  private async ejecutarIntentoDescubrimiento(
+    browser: Browser,
+    config: LigaScrapingConfig,
+    intento: number,
+    maxIntentos: number,
+    acumulado: {
+      competencia: string;
+      etapa: string;
+      equipos: EquipoWhoScoredDescubierto[];
+      bloqueoDetectado: boolean;
+      motivoBloqueo: string | null;
+    },
+  ): Promise<{
+    acumulado: {
+      competencia: string;
+      etapa: string;
+      equipos: EquipoWhoScoredDescubierto[];
+      bloqueoDetectado: boolean;
+      motivoBloqueo: string | null;
+    };
+    finalizar: boolean;
+  }> {
+    const context: BrowserContext = await browser.newContext({
+      userAgent:
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+      viewport: { width: 1920, height: 1080 },
+      locale: 'en-GB',
+    });
+    const page: Page = await context.newPage();
+
+    try {
+      await this.configurarInterceptores(page);
+      const url = this.construirUrlDescubrimiento(config);
+      this.logger.log(
+        `Descubriendo competición WhoScored (${config.liga}, intento ${intento}/${maxIntentos}): ${url}`,
+      );
+
+      const response = await page
+        .goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 })
+        .catch(() => null);
+      const statusHttp =
+        response && typeof (response as any).status === 'function'
+          ? (response as any).status()
+          : null;
+
+      const deteccion = await this.detectarBloqueoAntiBot(page, statusHttp);
+      if (deteccion.bloqueado) {
+        this.logger.warn(
+          `Liga ${config.liga} intento ${intento}/${maxIntentos}: ${deteccion.motivo}`,
+        );
+        return {
+          acumulado: {
+            ...acumulado,
+            bloqueoDetectado: true,
+            motivoBloqueo:
+              'Bloqueo anti-bot persistente durante el descubrimiento de equipos',
+          },
+          finalizar: false,
+        };
+      }
+
+      await this.extraerMetadatosTemporadaYEtapa(page, config);
+      const competencia = await this.extraerTituloCompetencia(
+        page,
+        acumulado.competencia,
+      );
+      const etapa = await this.extraerNombreEtapa(page, acumulado.etapa);
+      const equipos = await this.extraerEquiposDesdeStandings(page);
+
+      if (equipos.length > 0) {
+        return {
+          acumulado: {
+            competencia,
+            etapa,
+            equipos,
+            bloqueoDetectado: false,
+            motivoBloqueo: null,
+          },
+          finalizar: true,
+        };
+      }
+
+      return {
+        acumulado: {
+          ...acumulado,
+          competencia,
+          etapa,
+          equipos,
+        },
+        finalizar: typeof page.evaluate !== 'function',
+      };
+    } finally {
+      await page.close().catch(() => null);
+      await context.close().catch(() => null);
+    }
+  }
+
+  private async ejecutarDescubrimientoConReintentos(
+    browser: Browser,
+    config: LigaScrapingConfig,
+    intento: number,
+    maxIntentos: number,
+    acumulado: {
+      competencia: string;
+      etapa: string;
+      equipos: EquipoWhoScoredDescubierto[];
+      bloqueoDetectado: boolean;
+      motivoBloqueo: string | null;
+    },
+  ): Promise<{
+    competencia: string;
+    etapa: string;
+    equipos: EquipoWhoScoredDescubierto[];
+    bloqueoDetectado: boolean;
+    motivoBloqueo: string | null;
+  }> {
+    const resultadoIntento = await this.ejecutarIntentoDescubrimiento(
+      browser,
+      config,
+      intento,
+      maxIntentos,
+      acumulado,
+    );
+    if (resultadoIntento.finalizar || intento >= maxIntentos) {
+      return resultadoIntento.acumulado;
+    }
+    await this.delayHumano(500 * intento, 1000 * intento);
+    return this.ejecutarDescubrimientoConReintentos(
+      browser,
+      config,
+      intento + 1,
+      maxIntentos,
+      resultadoIntento.acumulado,
+    );
+  }
+
   public async descubrirEstructuraCompeticion(
     config: LigaScrapingConfig,
   ): Promise<EstructuraCompeticionWhoScored> {
@@ -571,46 +752,42 @@ export class WhoScoredPlaywrightService
     }
 
     const browser = await this.obtenerNavegador();
-    const context: BrowserContext = await browser.newContext({
-      userAgent:
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-      viewport: { width: 1920, height: 1080 },
-      locale: 'en-GB',
-    });
+    const maxIntentos = Math.max(1, this.scrapingConfig.discoveryMaxRetries || 3);
+    const acumuladoInicial = {
+      competencia: nombreTorneo,
+      etapa: 'Regular Season',
+      equipos: [] as EquipoWhoScoredDescubierto[],
+      bloqueoDetectado: false,
+      motivoBloqueo: null as string | null,
+    };
 
-    const page: Page = await context.newPage();
-    let competencia = nombreTorneo;
-    let etapa = 'Regular Season';
-    let equipos: EquipoWhoScoredDescubierto[] = [];
-
-    try {
-      await this.configurarInterceptores(page);
-      const url = this.construirUrlDescubrimiento(config);
-      this.logger.log(`Descubriendo competición WhoScored (${config.liga}): ${url}`);
-
-      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => null);
-      await this.esperarSiHayChallenge(page);
-
-      await this.extraerMetadatosTemporadaYEtapa(page, config);
-      competencia = await this.extraerTituloCompetencia(page, competencia);
-      etapa = await this.extraerNombreEtapa(page, etapa);
-      equipos = await this.extraerEquiposDesdeStandings(page);
-    } finally {
-      await page.close().catch(() => null);
-      await context.close().catch(() => null);
-    }
+    const acumulado = await this.ejecutarDescubrimientoConReintentos(
+      browser,
+      config,
+      1,
+      maxIntentos,
+      acumuladoInicial,
+    );
 
     const resEstructura: EstructuraCompeticionWhoScored = {
       tournamentId: config.tournamentId,
       seasonId: config.seasonId,
       stageId: config.stageId,
-      competencia,
-      etapa,
+      competencia: acumulado.competencia,
+      etapa: acumulado.etapa,
       temporadaEtiqueta: this.scrapingConfig.seasonLabel,
-      equipos,
+      equipos: acumulado.equipos,
+      ...(acumulado.bloqueoDetectado
+        ? {
+            bloqueoDetectado: true,
+            motivoBloqueo:
+              acumulado.motivoBloqueo ??
+              'Bloqueo anti-bot persistente durante el descubrimiento de equipos',
+          }
+        : {}),
     };
 
-    if (this.cacheService && equipos.length > 0) {
+    if (this.cacheService && acumulado.equipos.length > 0) {
       await this.cacheService.guardarEstructuraCompeticion(
         nombreTorneo,
         this.scrapingConfig.seasonLabel,
@@ -730,8 +907,14 @@ export class WhoScoredPlaywrightService
   private async resolverListaEquipos(
     config: LigaScrapingConfig,
     equipos?: EquipoWhoScoredDescubierto[],
-  ): Promise<EquipoWhoScoredDescubierto[]> {
-    if (equipos && equipos.length > 0) return equipos;
+  ): Promise<{
+    equipos: EquipoWhoScoredDescubierto[];
+    bloqueoDetectado?: boolean;
+    motivoBloqueo?: string | null;
+  }> {
+    if (equipos && equipos.length > 0) {
+      return { equipos };
+    }
 
     const estructura = await this.descubrirEstructuraCompeticion(config);
     if (estructura.stageId) {
@@ -740,7 +923,11 @@ export class WhoScoredPlaywrightService
     if (estructura.seasonId) {
       config.seasonId = estructura.seasonId;
     }
-    return estructura.equipos;
+    return {
+      equipos: estructura.equipos,
+      bloqueoDetectado: estructura.bloqueoDetectado,
+      motivoBloqueo: estructura.motivoBloqueo,
+    };
   }
 
   private async consultarFeedResumenConReintentos(
@@ -866,7 +1053,23 @@ export class WhoScoredPlaywrightService
     try {
       await this.configurarInterceptores(page);
 
-      const listaEquipos = await this.resolverListaEquipos(config, equipos);
+      const {
+        equipos: listaEquipos,
+        bloqueoDetectado,
+        motivoBloqueo,
+      } = await this.resolverListaEquipos(config, equipos);
+
+      if (listaEquipos.length === 0 && bloqueoDetectado) {
+        const motivo =
+          motivoBloqueo ??
+          'Bloqueo anti-bot persistente durante el descubrimiento de equipos';
+        this.logger.warn(`Liga ${config.liga}: ${motivo}`);
+        incidencias.push({
+          tipo: 'BLOQUEO_ANTIBOT_PERSISTENTE',
+          detalle: motivo,
+        });
+      }
+
       const refererUrl = `https://www.whoscored.com/Regions/${config.regionId}/Tournaments/${config.tournamentId}/Seasons/${config.seasonId}/Stages/${config.stageId}`;
 
       await listaEquipos.reduce<Promise<void>>(async (prev, equipo) => {

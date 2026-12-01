@@ -25,11 +25,31 @@ try {
   prometheusIoClient = undefined;
 }
 
+export type PreScrapeHook = () => Promise<void> | void;
+
+export interface SyncScrapingMetricsInput {
+  contadoresPorEstado: Record<string, number>;
+  incidentesPorLiga: Record<string, number>;
+  resumenLigasUltimaEjecucion: Array<{
+    liga: string;
+    tasaAsociacion: number;
+  }>;
+  duracionesEjecucionesRecientes: Array<{
+    ejecucionId: string;
+    ligas: Array<{ liga: string; duracionSegundos: number }>;
+  }>;
+  tieneEjecucionesPersistidas: boolean;
+}
+
 @Injectable()
 export class AppMetricsService implements OnModuleInit {
   private readonly logger = new Logger(AppMetricsService.name);
   private readonly registry: promClient.Registry;
   private readonly registries: promClient.Registry[];
+  private readonly preScrapeHooks: PreScrapeHook[] = [];
+  private readonly scrapingExecutionsInMemory = new Map<string, number>();
+  private readonly scrapingIncidentsInMemory = new Map<string, number>();
+  private readonly observedScrapingExecutionIds = new Set<string>();
 
   // Trading & OMS
   private ordersTotal!: promClient.Counter<string>;
@@ -88,6 +108,121 @@ export class AppMetricsService implements OnModuleInit {
 
   public getRegistry(): promClient.Registry {
     return this.registry;
+  }
+
+  public registerPreScrapeHook(hook: PreScrapeHook): void {
+    if (!this.preScrapeHooks.includes(hook)) {
+      this.preScrapeHooks.push(hook);
+    }
+  }
+
+  public async runPreScrapeHooks(): Promise<void> {
+    await Promise.all(
+      this.preScrapeHooks.map((hook) => this.ejecutarPreScrapeHookSeguro(hook)),
+    );
+  }
+
+  private async ejecutarPreScrapeHookSeguro(hook: PreScrapeHook): Promise<void> {
+    try {
+      await hook();
+    } catch (err: any) {
+      this.logger.warn(
+        `Fallo al ejecutar pre-scrape hook de observabilidad: ${err?.message ?? String(err)}`,
+      );
+    }
+  }
+
+  public markScrapingExecutionObserved(ejecucionId: string): void {
+    if (ejecucionId) {
+      this.observedScrapingExecutionIds.add(ejecucionId);
+    }
+  }
+
+  public sincronizarMetricasScrapingDesdePersistencia(
+    input: SyncScrapingMetricsInput,
+  ): void {
+    try {
+      this.sincronizarContadoresEstadoScraping(input.contadoresPorEstado);
+      this.sincronizarIncidentesScrapingPorLiga(input.incidentesPorLiga);
+      this.sincronizarTasasAsociacionRecientes(input);
+      this.sincronizarDuracionesScrapingRecientes(
+        input.duracionesEjecucionesRecientes,
+      );
+    } catch (err: any) {
+      this.logger.warn(
+        `Fallo al sincronizar métricas de scraping desde persistencia: ${err?.message ?? String(err)}`,
+      );
+    }
+  }
+
+  private sincronizarContadoresEstadoScraping(
+    contadoresPorEstado: Record<string, number>,
+  ): void {
+    const estadosSincronizables: EstadoScrapingMetrica[] = [
+      EstadoScrapingMetrica.EXITOSO,
+      EstadoScrapingMetrica.PARCIAL,
+      EstadoScrapingMetrica.FALLIDO,
+      EstadoScrapingMetrica.RECUPERADA_ATASCO,
+    ];
+
+    for (const estado of estadosSincronizables) {
+      const dbCount = Math.max(0, contadoresPorEstado[estado] ?? 0);
+      const memCount = this.scrapingExecutionsInMemory.get(estado) ?? 0;
+      const delta = Math.max(0, dbCount - memCount);
+      if (delta > 0) {
+        this.scrapingExecutionsTotal.inc({ estado }, delta);
+        this.scrapingExecutionsInMemory.set(estado, memCount + delta);
+      }
+    }
+  }
+
+  private sincronizarIncidentesScrapingPorLiga(
+    incidentesPorLiga: Record<string, number>,
+  ): void {
+    for (const [liga, rawCount] of Object.entries(incidentesPorLiga)) {
+      const dbCount = Math.max(0, rawCount ?? 0);
+      const memCount = this.scrapingIncidentsInMemory.get(liga) ?? 0;
+      const delta = Math.max(0, dbCount - memCount);
+      if (delta > 0) {
+        this.scrapingIncidentsTotal.inc({ liga }, delta);
+        this.scrapingIncidentsInMemory.set(liga, memCount + delta);
+      }
+    }
+  }
+
+  private sincronizarTasasAsociacionRecientes(
+    input: SyncScrapingMetricsInput,
+  ): void {
+    if (
+      !input.tieneEjecucionesPersistidas ||
+      input.resumenLigasUltimaEjecucion.length === 0
+    ) {
+      return;
+    }
+
+    for (const item of input.resumenLigasUltimaEjecucion) {
+      this.setPlayerMatchRate(item.liga, item.tasaAsociacion);
+    }
+  }
+
+  private sincronizarDuracionesScrapingRecientes(
+    duracionesEjecucionesRecientes: SyncScrapingMetricsInput['duracionesEjecucionesRecientes'],
+  ): void {
+    for (const ejecucion of duracionesEjecucionesRecientes) {
+      if (
+        !ejecucion.ejecucionId ||
+        this.observedScrapingExecutionIds.has(ejecucion.ejecucionId)
+      ) {
+        continue;
+      }
+      for (const ligaItem of ejecucion.ligas) {
+        this.scrapingDuration.observe(
+          { liga: ligaItem.liga },
+          Math.max(0, ligaItem.duracionSegundos),
+        );
+      }
+      this.observedScrapingExecutionIds.add(ejecucion.ejecucionId);
+    }
   }
 
   private initializeMetrics(): void {
@@ -239,6 +374,9 @@ export class AppMetricsService implements OnModuleInit {
   private inicializarMetricasTrading(): void {
     for (const tipo of Object.values(TipoOrdenMetrica)) {
       for (const mercado of Object.values(MercadoMetrica)) {
+        if (tipo === TipoOrdenMetrica.VENTA && mercado === MercadoMetrica.PRIMARIO) {
+          continue;
+        }
         for (const estado of Object.values(EstadoOrdenMetrica)) {
           this.ordersTotal.inc({ tipo, mercado, estado }, 0);
         }
@@ -404,6 +542,10 @@ export class AppMetricsService implements OnModuleInit {
   recordScrapingExecution(estado: EstadoScrapingMetrica | string): void {
     try {
       this.scrapingExecutionsTotal.inc({ estado }, 1);
+      this.scrapingExecutionsInMemory.set(
+        estado,
+        (this.scrapingExecutionsInMemory.get(estado) ?? 0) + 1,
+      );
     } catch (err: any) {
       this.logger.warn(`Fallo al registrar métrica recordScrapingExecution: ${err.message}`);
     }
@@ -429,6 +571,10 @@ export class AppMetricsService implements OnModuleInit {
   recordScrapingIncident(liga: LigaScrapingMetrica | string): void {
     try {
       this.scrapingIncidentsTotal.inc({ liga }, 1);
+      this.scrapingIncidentsInMemory.set(
+        liga,
+        (this.scrapingIncidentsInMemory.get(liga) ?? 0) + 1,
+      );
     } catch (err: any) {
       this.logger.warn(`Fallo al registrar métrica recordScrapingIncident: ${err.message}`);
     }

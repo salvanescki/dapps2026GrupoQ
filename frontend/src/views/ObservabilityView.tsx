@@ -1,5 +1,7 @@
-import React from 'react';
+import React, { useMemo } from 'react';
+import { useAuth } from '../hooks/useAuth';
 import { useObservability } from '../hooks/useObservability';
+import { AppLayout } from '../components/layout/AppLayout';
 import { ObservabilityToolbar } from '../components/admin/observability/ObservabilityToolbar';
 import { HealthStatusCard } from '../components/admin/observability/HealthStatusCard';
 import { MarketplaceMetricsCard } from '../components/admin/observability/MarketplaceMetricsCard';
@@ -8,9 +10,13 @@ import { ScrapingMetricsCard } from '../components/admin/observability/ScrapingM
 import { SystemIntegrationCard } from '../components/admin/observability/SystemIntegrationCard';
 import { Spinner } from '../components/ui/Spinner';
 import { Alert } from '../components/ui/Alert';
+import { construirItemsNavegacion } from '../utils/navegacion';
+import '../styles/components.css';
+import '../styles/marketplace.css';
 import '../styles/observability.css';
 
 export function ObservabilityView() {
+  const { usuario, logout } = useAuth();
   const {
     cargando,
     actualizando,
@@ -28,8 +34,23 @@ export function ObservabilityView() {
     refrescar,
   } = useObservability();
 
+  const navItems = useMemo(
+    () => construirItemsNavegacion(usuario?.rol),
+    [usuario?.rol],
+  );
+
+  const navbarProps = useMemo(
+    () => ({
+      titulo: 'Football Token Marketplace',
+      items: navItems,
+      onLogout: logout,
+      brandLink: '/',
+    }),
+    [navItems, logout],
+  );
+
   return (
-    <div className="observability-page">
+    <AppLayout className="observability-page" navbarProps={navbarProps}>
       <div className="observability-container">
         <header className="observability-header">
           <div>
@@ -93,6 +114,6 @@ export function ObservabilityView() {
           </main>
         )}
       </div>
-    </div>
+    </AppLayout>
   );
 }
