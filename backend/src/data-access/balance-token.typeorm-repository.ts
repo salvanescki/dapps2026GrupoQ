@@ -71,4 +71,27 @@ export class BalanceTokenTypeOrmRepository implements IBalanceTokenRepository {
 
     return Number(res?.total ?? 0);
   }
+
+  async obtenerBalancesDisponiblesPorJugadores(
+    usuarioId: string,
+    jugadorIds: string[],
+  ): Promise<Map<string, number>> {
+    const resultado = new Map<string, number>();
+    if (!jugadorIds || jugadorIds.length === 0) {
+      return resultado;
+    }
+
+    const rows = await this.ormRepository.manager.query(
+      `SELECT jugador_id, cantidad_disponible
+       FROM balances_tokens
+       WHERE usuario_id = $1 AND jugador_id = ANY($2)`,
+      [usuarioId, jugadorIds],
+    );
+
+    for (const row of rows) {
+      resultado.set(row.jugador_id, Number(row.cantidad_disponible));
+    }
+
+    return resultado;
+  }
 }

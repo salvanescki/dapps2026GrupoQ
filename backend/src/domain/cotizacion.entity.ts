@@ -65,6 +65,17 @@ export class Cotizacion {
     return new Cotizacion(props);
   }
 
+  public static calcularVariacionPorcentual(
+    valorActual: number,
+    valorPrevio: number | null,
+  ): number {
+    if (valorPrevio === null || valorPrevio <= 0) {
+      return 0.0;
+    }
+    const variacion = ((valorActual - valorPrevio) / valorPrevio) * 100;
+    return Math.round((variacion + Number.EPSILON) * 100) / 100;
+  }
+
   public validarInvariantes(): void {
     if (!this._jugadorId || this._jugadorId.trim().length === 0) {
       throw new ReglaDeNegocioException(
