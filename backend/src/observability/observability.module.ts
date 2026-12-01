@@ -10,6 +10,7 @@ import {
 import { APP_INTERCEPTOR } from '@nestjs/core';
 import { PrometheusModule } from '@willsoto/nestjs-prometheus';
 import { LoggerModule } from 'nestjs-pino';
+import { AuthModule } from '../auth/auth.module';
 import { AuditAspectRegistry } from './aspects/audit-aspect.registry';
 import { createPinoLoggerConfig } from './config/pino-logger.config';
 import { MetricsController } from './controllers/metrics.controller';
@@ -25,12 +26,15 @@ import { AuditLoggerService } from './services/audit-logger.service';
     LoggerModule.forRootAsync({
       useFactory: () => createPinoLoggerConfig(),
     }),
-    PrometheusModule.register({
-      path: '/metrics',
+    PrometheusModule.registerAsync({
+      imports: [AuthModule],
       controller: MetricsController,
-      defaultMetrics: {
-        enabled: true,
-      },
+      useFactory: () => ({
+        path: '/metrics',
+        defaultMetrics: {
+          enabled: true,
+        },
+      }),
     }),
   ],
   providers: [

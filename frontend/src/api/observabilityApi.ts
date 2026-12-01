@@ -1,11 +1,67 @@
 import {
   SondaReadinessData,
   SondaLivenessData,
+  ResumenIngestionApiResponse,
   UMBRAL_HEAP_BYTES,
   UMBRAL_RSS_BYTES,
 } from '../types/observability.types';
 
 const BASE_URL = (import.meta.env.VITE_API_URL || '/api').replace(/\/$/, '');
+
+function esObjetoPlano(valor: unknown): valor is Record<string, unknown> {
+  return valor !== null && typeof valor === 'object' && !Array.isArray(valor);
+}
+
+function construirHeadersObservabilidad(
+  accept: string,
+  tokenDeAcceso?: string | null
+): Record<string, string> {
+  const token = typeof tokenDeAcceso === 'string' ? tokenDeAcceso.trim() : '';
+  if (token.length > 0) {
+    return {
+      Accept: accept,
+      Authorization: `Bearer ${token}`,
+    };
+  }
+  return { Accept: accept };
+}
+
+function lanzarErrorHttpObservabilidad(status: number, recurso: string): never {
+  if (status === 401) {
+    throw new Error(
+      'Sesión expirada o no autorizada (401). Iniciá sesión nuevamente como administrador.'
+    );
+  }
+  if (status === 403) {
+    throw new Error(
+      'Acceso denegado (403). Se requiere rol de administrador para consultar la telemetría.'
+    );
+  }
+  throw new Error(`Error ${status} al obtener ${recurso}`);
+}
+
+export function esPayloadTerminusValido(data: unknown): boolean {
+  if (!esObjetoPlano(data)) {
+    return false;
+  }
+  const details = esObjetoPlano(data.details) ? data.details : {};
+  const info = esObjetoPlano(data.info) ? data.info : {};
+  const error = esObjetoPlano(data.error) ? data.error : {};
+  return Object.keys({ ...info, ...error, ...details }).length > 0;
+}
+
+export function esPayloadResumenIngestionValido(
+  data: unknown
+): data is ResumenIngestionApiResponse {
+  if (!esObjetoPlano(data)) {
+    return false;
+  }
+  return (
+    esObjetoPlano(data.contadores) &&
+    esObjetoPlano(data.saludProgramacion) &&
+    Array.isArray(data.resumenLigas)
+  );
+}
 
 export function resolverDetallesLiveness(data: any): Record<string, any> {
   if (data?.details && Object.keys(data.details).length > 0) {
@@ -49,81 +105,88 @@ export function resolverBytesMemoria(
 }
 
 export interface ObservabilityApi {
-  obtenerMetrics(signal?: AbortSignal): Promise<string>;
+  obtenerMetrics(signal?: AbortSignal, tokenDeAcceso?: string | null): Promise<string>;
   obtenerHealthReady(signal?: AbortSignal): Promise<SondaReadinessData>;
   obtenerHealthLive(signal?: AbortSignal): Promise<SondaLivenessData>;
+  obtenerResumenIngestion?(
+    signal?: AbortSignal,
+    tokenDeAcceso?: string | null
+  ): Promise<ResumenIngestionApiResponse>;
 }
 
 export class ObservabilityApiClient implements ObservabilityApi {
-  async obtenerMetrics(signal?: AbortSignal): Promise<string> {
+  async obtenerMetrics(signal?: AbortSignal, tokenDeAcceso?: string | null): Promise<string> {
     const url = `${BASE_URL}/metrics`;
     const response = await fetch(url, {
       signal,
-      headers: { Accept: 'text/plain' },
+      headers: construirHeadersObservabilidad('text/plain', tokenDeAcceso),
     });
 
     if (!response.ok) {
-      throw new Error(`Error ${response.status} al obtener métricas de Prometheus`);
+      lanzarErrorHttpObservabilidad(response.status, 'métricas de Prometheus');
     }
 
     return response.text();
   }
 
+  async obtenerResumenIngestion(
+    signal?: AbortSignal,
+    tokenDeAcceso?: string | null
+  ): Promise<ResumenIngestionApiResponse> {
+    const url = `${BASE_URL}/observability/ingestion`;
+    const response = await fetch(url, {
+      signal,
+      headers: construirHeadersObservabilidad('application/json', tokenDeAcceso),
+    });
+
+    if (!response.ok) {
+      lanzarErrorHttpObservabilidad(response.status, 'el resumen de ingestión');
+    }
+
+    const data = await response.json().catch(() => null);
+    if (!esPayloadResumenIngestionValido(data)) {
+      throw new Error('Respuesta incompleta o malformada de /observability/ingestion');
+    }
+
+    return data;
+  }
+
   async obtenerHealthReady(signal?: AbortSignal): Promise<SondaReadinessData> {
     const url = `${BASE_URL}/health/ready`;
-    try {
-      const response = await fetch(url, {
-        signal,
-        headers: { Accept: 'application/json' },
-      });
+    const response = await fetch(url, {
+      signal,
+      headers: { Accept: 'application/json' },
+    });
 
-      const data = await response.json().catch(() => null);
-
-      if (response.status === 200 || response.status === 503) {
-        return this.mapearTerminusReadiness(data);
-      }
-
-      throw new Error(`Error HTTP ${response.status}`);
-    } catch (error: any) {
-      if (error?.name === 'AbortError') throw error;
-      return {
-        estadoGlobal: 'error',
-        baseDatos: { estado: 'down', mensaje: 'No fue posible contactar la sonda' },
-        redis: { estado: 'down', mensaje: 'No fue posible contactar la sonda' },
-        footballData: { estado: 'down', mensaje: 'No fue posible contactar la sonda' },
-        error: error?.message || 'Error de comunicación con /health/ready',
-      };
+    if (response.status !== 200 && response.status !== 503) {
+      throw new Error(`Error HTTP ${response.status} al consultar /health/ready`);
     }
+
+    const data = await response.json().catch(() => null);
+    if (!esPayloadTerminusValido(data)) {
+      throw new Error('Respuesta incompleta o malformada de la sonda de salud /health/ready');
+    }
+
+    return this.mapearTerminusReadiness(data);
   }
 
   async obtenerHealthLive(signal?: AbortSignal): Promise<SondaLivenessData> {
     const url = `${BASE_URL}/health/live`;
-    try {
-      const response = await fetch(url, {
-        signal,
-        headers: { Accept: 'application/json' },
-      });
+    const response = await fetch(url, {
+      signal,
+      headers: { Accept: 'application/json' },
+    });
 
-      const data = await response.json().catch(() => null);
-
-      if (response.status === 200 || response.status === 503) {
-        return this.mapearTerminusLiveness(data);
-      }
-
-      throw new Error(`Error HTTP ${response.status}`);
-    } catch (error: any) {
-      if (error?.name === 'AbortError') throw error;
-      return {
-        estadoGlobal: 'error',
-        memoriaHeapBytes: 0,
-        umbralHeapBytes: UMBRAL_HEAP_BYTES,
-        porcentajeHeap: 0,
-        memoriaRssBytes: 0,
-        umbralRssBytes: UMBRAL_RSS_BYTES,
-        porcentajeRss: 0,
-        error: error?.message || 'Error de comunicación con /health/live',
-      };
+    if (response.status !== 200 && response.status !== 503) {
+      throw new Error(`Error HTTP ${response.status} al consultar /health/live`);
     }
+
+    const data = await response.json().catch(() => null);
+    if (!esPayloadTerminusValido(data)) {
+      throw new Error('Respuesta incompleta o malformada de la sonda de salud /health/live');
+    }
+
+    return this.mapearTerminusLiveness(data);
   }
 
   private mapearTerminusReadiness(data: any): SondaReadinessData {

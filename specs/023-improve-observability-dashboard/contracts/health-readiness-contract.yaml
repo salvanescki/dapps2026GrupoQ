@@ -1,0 +1,219 @@
+openapi: 3.0.3
+info:
+  title: Observability Health Probes Contract (Feature 023)
+  version: 1.1.0
+  description: >
+    Contrato REST de las sondas de salud (/health/ready y /health/live) garantizando
+    la preservación del desglose individual de dependencias en respuestas HTTP 200 y 503
+    a través del HttpExceptionFilter global.
+
+paths:
+  /health/ready:
+    get:
+      tags:
+        - Observabilidad
+      summary: Sonda de preparación (Readiness Probe)
+      description: >
+        Verifica la disponibilidad operativa de PostgreSQL (database), Redis L1 (redis)
+        y Football-Data.org (footballData). La evaluación de Football-Data utiliza ventana
+        de estabilización TTL y deduplicación en vuelo para evitar saturar la cuota externa
+        de 10 req/min y eliminar falsas oscilaciones. Tanto en HTTP 200 como en HTTP 503,
+        el servidor preserva intacto el objeto HealthCheckResult de @nestjs/terminus con
+        el estado aislado de cada dependencia.
+      responses:
+        '200':
+          description: Todas las dependencias críticas están disponibles.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReadinessHealthCheckResult'
+              example:
+                status: ok
+                info:
+                  database:
+                    status: up
+                  redis:
+                    status: up
+                  footballData:
+                    status: up
+                    httpStatus: 200
+                error: {}
+                details:
+                  database:
+                    status: up
+                  redis:
+                    status: up
+                  footballData:
+                    status: up
+                    httpStatus: 200
+        '503':
+          description: >
+            Al menos una dependencia crítica no está disponible o excedió el timeout.
+            Preserva el desglose individual de TODAS las dependencias evaluadas
+            (saludables en info/details como up, degradadas en error/details como down).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReadinessHealthCheckResult'
+              examples:
+                degradacionParcialRedis:
+                  summary: Fallo aislado de Redis con PostgreSQL y Football-Data saludables
+                  value:
+                    status: error
+                    info:
+                      database:
+                        status: up
+                      footballData:
+                        status: up
+                        httpStatus: 200
+                    error:
+                      redis:
+                        status: down
+                        message: Connection timeout after 2000ms
+                    details:
+                      database:
+                        status: up
+                      redis:
+                        status: down
+                        message: Connection timeout after 2000ms
+                      footballData:
+                        status: up
+                        httpStatus: 200
+                falloTotal:
+                  summary: Caída simultánea de todas las dependencias críticas
+                  value:
+                    status: error
+                    info: {}
+                    error:
+                      database:
+                        status: down
+                        message: Connection refused
+                      redis:
+                        status: down
+                        message: ECONNREFUSED
+                      footballData:
+                        status: down
+                        message: Timeout de conexión tras 3000ms al consultar Football-Data
+                    details:
+                      database:
+                        status: down
+                        message: Connection refused
+                      redis:
+                        status: down
+                        message: ECONNREFUSED
+                      footballData:
+                        status: down
+                        message: Timeout de conexión tras 3000ms al consultar Football-Data
+
+  /health/live:
+    get:
+      tags:
+        - Observabilidad
+      summary: Sonda de vivacidad (Liveness Probe)
+      description: >
+        Verifica que el proceso Node.js se encuentre dentro de los umbrales de memoria
+        (Heap <= 300 MB, RSS <= 1 GB). Preserva la estructura HealthCheckResult tanto
+        en HTTP 200 como en HTTP 503.
+      responses:
+        '200':
+          description: El proceso se encuentra saludable y dentro de los límites de memoria.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LivenessHealthCheckResult'
+        '503':
+          description: El proceso superó los umbrales de Heap o RSS; preserva el detalle individual.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LivenessHealthCheckResult'
+
+components:
+  schemas:
+    HealthIndicatorDetail:
+      type: object
+      required:
+        - status
+      properties:
+        status:
+          type: string
+          enum:
+            - up
+            - down
+        message:
+          type: string
+          description: Motivo descriptivo cuando status es down.
+        httpStatus:
+          type: integer
+          description: Código HTTP observado en la sonda externa (cuando aplica).
+        mode:
+          type: string
+          description: Modo operativo especial (por ejemplo, disabled para Redis deshabilitado).
+        bytes:
+          type: integer
+          description: Consumo de memoria en bytes (en sonda liveness).
+
+    ReadinessHealthCheckResult:
+      type: object
+      required:
+        - status
+        - details
+      properties:
+        status:
+          type: string
+          enum:
+            - ok
+            - error
+            - shutting_down
+        info:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/HealthIndicatorDetail'
+        error:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/HealthIndicatorDetail'
+        details:
+          type: object
+          required:
+            - database
+            - redis
+            - footballData
+          properties:
+            database:
+              $ref: '#/components/schemas/HealthIndicatorDetail'
+            redis:
+              $ref: '#/components/schemas/HealthIndicatorDetail'
+            footballData:
+              $ref: '#/components/schemas/HealthIndicatorDetail'
+
+    LivenessHealthCheckResult:
+      type: object
+      required:
+        - status
+        - details
+      properties:
+        status:
+          type: string
+          enum:
+            - ok
+            - error
+            - shutting_down
+        info:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/HealthIndicatorDetail'
+        error:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/HealthIndicatorDetail'
+        details:
+          type: object
+          required:
+            - memory_heap
+            - memory_rss
+          properties:
+            memory_heap:
+              $ref: '#/components/schemas/HealthIndicatorDetail'
+            memory_rss:
+              $ref: '#/components/schemas/HealthIndicatorDetail'

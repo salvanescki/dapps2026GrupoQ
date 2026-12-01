@@ -1,27 +1,25 @@
-import { Test, TestingModule } from '@nestjs/testing';
 import { INestApplication } from '@nestjs/common';
 import * as request from 'supertest';
-import { ObservabilityModule } from '../../../src/observability/observability.module';
 import { AppMetricsService } from '../../../src/observability/services/app-metrics.service';
+import {
+  ContextoMetricasAuth,
+  crearContextoMetricasAuth,
+} from './metrics-auth-test.helper';
 
 describe('Marketplace Trading Metrics via GET /metrics (Integration)', () => {
+  let ctx: ContextoMetricasAuth;
   let app: INestApplication;
   let metricsService: AppMetricsService;
 
   beforeAll(async () => {
-    const moduleFixture: TestingModule = await Test.createTestingModule({
-      imports: [ObservabilityModule],
-    }).compile();
-
-    app = moduleFixture.createNestApplication();
-    await app.init();
-
-    metricsService = moduleFixture.get<AppMetricsService>(AppMetricsService);
-  });
+    ctx = await crearContextoMetricasAuth();
+    app = ctx.app;
+    metricsService = ctx.metricsService;
+  }, 90000);
 
   afterAll(async () => {
-    if (app) {
-      await app.close();
+    if (ctx) {
+      await ctx.cerrar();
     }
   });
 
@@ -40,6 +38,7 @@ describe('Marketplace Trading Metrics via GET /metrics (Integration)', () => {
 
     const response = await request(app.getHttpServer())
       .get('/metrics')
+      .set('Authorization', `Bearer ${ctx.adminToken}`)
       .expect(200);
 
     const text = response.text;

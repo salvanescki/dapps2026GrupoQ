@@ -87,6 +87,7 @@ export enum CategoriaEvaluacionMetrica {
 
 export enum EstadoScrapingMetrica {
   EXITOSO = 'exitoso',
+  PARCIAL = 'parcial',
   FALLIDO = 'fallido',
   RECUPERADA_ATASCO = 'recuperada_atasco',
 }

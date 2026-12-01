@@ -9,6 +9,7 @@ export class RedisHealthIndicator extends HealthIndicator {
   private client: Redis | null = null;
   private readonly isInjectedClient: boolean = false;
   private readonly timeoutMs: number = 2000;
+  private pingEnVuelo: Promise<HealthIndicatorResult> | null = null;
 
   constructor(@Optional() @Inject('REDIS_CLIENT') injectedClient?: Redis) {
     super();
@@ -48,12 +49,31 @@ export class RedisHealthIndicator extends HealthIndicator {
       return this.getStatus(key, true, { mode: 'disabled' });
     }
 
+    if (this.pingEnVuelo) {
+      return this.pingEnVuelo;
+    }
+
+    const ejecucion = this.ejecutarPing(key).finally(() => {
+      this.pingEnVuelo = null;
+    });
+    this.pingEnVuelo = ejecucion;
+    return ejecucion;
+  }
+
+  private async ejecutarPing(key: string): Promise<HealthIndicatorResult> {
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+
     try {
       const client = this.getClient();
       const pingPromise = client.ping();
-      const timeoutPromise = new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error(`Timeout de conexión tras ${this.timeoutMs}ms`)), this.timeoutMs),
-      );
+      void pingPromise.catch(() => undefined);
+
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timeoutId = setTimeout(
+          () => reject(new Error(`Timeout de conexión tras ${this.timeoutMs}ms`)),
+          this.timeoutMs,
+        );
+      });
 
       const result = await Promise.race([pingPromise, timeoutPromise]);
       if (result === 'PONG') {
@@ -61,8 +81,15 @@ export class RedisHealthIndicator extends HealthIndicator {
       }
       throw new Error(`Respuesta inesperada de Redis: ${result}`);
     } catch (error: any) {
+      if (!this.isInjectedClient && this.client) {
+        this.client.disconnect();
+      }
       const result = this.getStatus(key, false, { message: error.message });
       throw new HealthCheckError('Fallo en health check de Redis', result);
+    } finally {
+      if (timeoutId !== undefined) {
+        clearTimeout(timeoutId);
+      }
     }
   }
 }

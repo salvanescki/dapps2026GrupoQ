@@ -1,0 +1,135 @@
+openapi: 3.0.3
+info:
+  title: Football Player Token Marketplace - Secured Metrics & Observability Contract
+  description: >
+    Contrato OpenAPI actualizado para el endpoint protegido de métricas Prometheus (`GET /metrics`)
+    y confirmación explícita de accesibilidad pública para las sondas de salud (`GET /health/ready`
+    y `GET /health/live`). Reutiliza exclusivamente el esquema Bearer JWT y la autorización RBAC
+    existente con rol `ADMIN`.
+  version: 1.1.0
+
+paths:
+  /metrics:
+    get:
+      tags:
+        - Observabilidad
+      summary: Obtener métricas en formato estándar de Prometheus (Solo ADMIN)
+      description: >
+        Expone todas las métricas estándar del runtime Node.js (CPU, memoria, event loop lag,
+        descriptores de archivos) y las métricas de negocio personalizadas del marketplace,
+        cotizaciones, scraping, integraciones externas, caché y autenticación.
+        Requiere autenticación mediante token Bearer JWT vigente perteneciente a una cuenta activa
+        con rol `ADMIN`.
+      security:
+        - bearer: []
+      responses:
+        '200':
+          description: Métricas en formato texto plano de Prometheus.
+          content:
+            text/plain; version=0.0.4; charset=utf-8:
+              schema:
+                type: string
+                example: |
+                  # HELP process_cpu_user_seconds_total Total user CPU time spent in seconds.
+                  # TYPE process_cpu_user_seconds_total counter
+                  process_cpu_user_seconds_total 1.25
+                  # HELP marketplace_orders_total Cantidad total de órdenes procesadas por el OMS.
+                  # TYPE marketplace_orders_total counter
+                  marketplace_orders_total{tipo="compra",mercado="primario",estado="completada"} 12
+                  # HELP quotes_active_strategy Indicador de estrategia activa (1 para activa, 0 para inactiva).
+                  # TYPE quotes_active_strategy gauge
+                  quotes_active_strategy{estrategia="GLOBAL_v1"} 1
+        '401':
+          description: >
+            No autenticado. Encabezado Authorization ausente o malformado, token JWT inválido o
+            expirado, o cuenta asociada inexistente o inactiva. No expone datos de métricas.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorRespuestaHttp'
+              examples:
+                sinCredencialesOTokenInvalido:
+                  summary: Sin token o token inválido/expirado
+                  value:
+                    codigoEstado: 401
+                    mensaje: 'No autenticado. Debe proporcionar un token Bearer válido.'
+                    marcaDeTiempo: '2026-12-01T01:30:00.000Z'
+                cuentaInactiva:
+                  summary: Cuenta inexistente o desactivada
+                  value:
+                    codigoEstado: 401
+                    mensaje: 'Cuenta inexistente o inactiva.'
+                    marcaDeTiempo: '2026-12-01T01:30:00.000Z'
+        '403':
+          description: >
+            Acceso denegado. Usuario autenticado y activo sin rol `ADMIN` (por ejemplo, rol `USUARIO`).
+            No expone datos de métricas.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorRespuestaHttp'
+              example:
+                codigoEstado: 403
+                mensaje: 'No posee los permisos necesarios para realizar esta acción.'
+                marcaDeTiempo: '2026-12-01T01:30:00.000Z'
+
+  /health/ready:
+    get:
+      tags:
+        - Observabilidad
+      summary: Sonda de preparación (Readiness Probe) — Acceso público sin cambios
+      description: >
+        Verifica disponibilidad de PostgreSQL, Redis L1 y Football-Data.org. Permanece fuera del
+        alcance de autenticación para consumo por balanceadores y orquestadores.
+      security: []
+      responses:
+        '200':
+          description: Todas las dependencias críticas se encuentran disponibles.
+        '503':
+          description: Al menos una dependencia crítica no está disponible.
+
+  /health/live:
+    get:
+      tags:
+        - Observabilidad
+      summary: Sonda de vivacidad (Liveness Probe) — Acceso público sin cambios
+      description: >
+        Verifica umbrales de memoria Heap y RSS del proceso Node.js. Permanece fuera del alcance
+        de autenticación para consumo por orquestadores.
+      security: []
+      responses:
+        '200':
+          description: Proceso saludable dentro de los límites de memoria permitidos.
+        '503':
+          description: Proceso fuera de los límites operativos de memoria.
+
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Token JWT emitido por `POST /auth/login` o `POST /auth/register`.
+
+  schemas:
+    ErrorRespuestaHttp:
+      type: object
+      required:
+        - codigoEstado
+        - mensaje
+        - marcaDeTiempo
+      properties:
+        codigoEstado:
+          type: integer
+          example: 401
+        mensaje:
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                type: string
+          example: 'No autenticado. Debe proporcionar un token Bearer válido.'
+        marcaDeTiempo:
+          type: string
+          format: date-time
+          example: '2026-12-01T01:30:00.000Z'

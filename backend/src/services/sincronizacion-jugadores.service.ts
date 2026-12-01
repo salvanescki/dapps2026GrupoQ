@@ -16,11 +16,19 @@ import { Liga } from '../domain/liga.entity';
 import { Equipo } from '../domain/equipo.entity';
 import { Jugador } from '../domain/jugador.entity';
 
+export interface LigaSincronizacionFallida {
+  codigo: string;
+  mensaje: string;
+}
+
 export interface SincronizacionResultado {
   mensaje: string;
   totalLigas: number;
   totalEquipos: number;
   totalJugadores: number;
+  estado?: 'exitoso' | 'parcial' | 'fallido';
+  ligasExitosas?: string[];
+  ligasFallidas?: LigaSincronizacionFallida[];
 }
 
 interface MetaLiga {
@@ -102,6 +110,8 @@ export class SincronizacionJugadoresService {
     let totalLigas = 0;
     let totalEquipos = 0;
     let totalJugadores = 0;
+    const ligasExitosas: string[] = [];
+    const ligasFallidas: LigaSincronizacionFallida[] = [];
 
     for (const metaLiga of LIGAS_DEFINIDAS) {
       try {
@@ -116,6 +126,13 @@ export class SincronizacionJugadoresService {
           );
 
         if (!response?.teams || !Array.isArray(response.teams)) {
+          ligasFallidas.push({
+            codigo: metaLiga.codigo,
+            mensaje: 'Respuesta sin arreglo válido de equipos desde football-data.org',
+          });
+          this.logger.warn(
+            `Liga ${metaLiga.codigo}: respuesta inválida o sin equipos desde football-data.org.`,
+          );
           continue;
         }
 
@@ -125,9 +142,14 @@ export class SincronizacionJugadoresService {
         );
         totalEquipos += resultadoEquipos.totalEquipos;
         totalJugadores += resultadoEquipos.totalJugadores;
+        ligasExitosas.push(metaLiga.codigo);
       } catch (error) {
         const mensajeError = obtenerMensajeError(error);
         const pilaError = error instanceof Error ? error.stack : undefined;
+        ligasFallidas.push({
+          codigo: metaLiga.codigo,
+          mensaje: mensajeError,
+        });
         this.logger.error(
           `Error al sincronizar liga ${metaLiga.codigo}: ${mensajeError}`,
           pilaError,
@@ -135,15 +157,36 @@ export class SincronizacionJugadoresService {
       }
     }
 
-    this.logger.log(
-      `Sincronización completada. Ligas: ${totalLigas}, Equipos: ${totalEquipos}, Jugadores: ${totalJugadores}`,
-    );
+    if (ligasExitosas.length === 0) {
+      const detalleFallos = ligasFallidas
+        .map((f) => `${f.codigo} (${f.mensaje})`)
+        .join('; ');
+      throw new Error(
+        `Sincronización de jugadores fallida en todas las ligas (${ligasFallidas.length}/${LIGAS_DEFINIDAS.length}): ${detalleFallos}`,
+      );
+    }
+
+    const estado: 'exitoso' | 'parcial' =
+      ligasFallidas.length > 0 ? 'parcial' : 'exitoso';
+
+    if (estado === 'parcial') {
+      this.logger.warn(
+        `Sincronización completada en estado PARCIAL. Exitosas: ${ligasExitosas.join(', ')}. Fallidas: ${ligasFallidas.map((f) => `${f.codigo} (${f.mensaje})`).join('; ')}`,
+      );
+    } else {
+      this.logger.log(
+        `Sincronización completada. Ligas: ${totalLigas}, Equipos: ${totalEquipos}, Jugadores: ${totalJugadores}`,
+      );
+    }
 
     return {
       mensaje: 'Sincronización de jugadores completada exitosamente.',
       totalLigas,
       totalEquipos,
       totalJugadores,
+      estado,
+      ligasExitosas,
+      ligasFallidas,
     };
   }
 

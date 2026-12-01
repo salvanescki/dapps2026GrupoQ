@@ -1,0 +1,459 @@
+openapi: 3.0.3
+info:
+  title: Football Player Token Marketplace API — Observabilidad e Ingestión
+  version: 1.1.0
+  description: >
+    Contrato REST y de telemetría para la feature 024-fix-data-ingestion-pipeline.
+    Documenta el nuevo endpoint protegido GET /observability/ingestion, la sincronización
+    persistida de GET /metrics y las extensiones aditivas retrocompatibles sobre
+    GET /scraping/ejecuciones y GET /scraping/ejecuciones/:id.
+
+servers:
+  - url: http://localhost:3000
+    description: Servidor backend local NestJS
+
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  schemas:
+    ErrorRespuestaHttp:
+      type: object
+      required:
+        - codigoEstado
+        - mensaje
+        - marcaDeTiempo
+      properties:
+        codigoEstado:
+          type: integer
+          example: 401
+        mensaje:
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                type: string
+          example: No autenticado. Debe proporcionar un token Bearer válido.
+        marcaDeTiempo:
+          type: string
+          format: date-time
+          example: '2026-12-01T03:00:00.000Z'
+
+    EstadoEjecucionScraping:
+      type: string
+      enum:
+        - en_progreso
+        - exitoso
+        - parcial
+        - fallido
+        - recuperada_atasco
+
+    DisparadorEjecucionScraping:
+      type: string
+      enum:
+        - programado
+        - manual
+        - independiente
+
+    EstadoLigaEjecucion:
+      type: string
+      enum:
+        - aprobada
+        - rechazada
+        - fallida
+
+    EstadoSaludProgramacion:
+      type: string
+      enum:
+        - al_dia
+        - degradado
+        - fallido
+        - vencido
+        - sin_ejecuciones
+
+    ResumenLigaEjecucion:
+      type: object
+      required:
+        - liga
+        - estado
+        - duracionSegundos
+        - descubiertos
+        - deduplicados
+        - asociados
+        - descartados
+        - tasaAsociacion
+        - incidentes
+        - motivo
+      properties:
+        liga:
+          type: string
+          example: FL1
+        estado:
+          $ref: '#/components/schemas/EstadoLigaEjecucion'
+        duracionSegundos:
+          type: number
+          minimum: 0
+          example: 142.35
+        descubiertos:
+          type: integer
+          minimum: 0
+          example: 0
+        deduplicados:
+          type: integer
+          minimum: 0
+          example: 0
+        asociados:
+          type: integer
+          minimum: 0
+          example: 0
+        descartados:
+          type: integer
+          minimum: 0
+          example: 0
+        tasaAsociacion:
+          type: number
+          minimum: 0
+          maximum: 100
+          example: 0
+        incidentes:
+          type: integer
+          minimum: 0
+          example: 1
+        motivo:
+          type: string
+          nullable: true
+          example: Bloqueo anti-bot persistente durante el descubrimiento de equipos
+
+    ResumenUltimaEjecucion:
+      type: object
+      required:
+        - id
+        - inicio
+        - fin
+        - ultimoLatido
+        - disparador
+        - estado
+        - jugadoresProcesados
+        - errores
+      properties:
+        id:
+          type: string
+          format: uuid
+        inicio:
+          type: string
+          format: date-time
+        fin:
+          type: string
+          format: date-time
+          nullable: true
+        ultimoLatido:
+          type: string
+          format: date-time
+        disparador:
+          $ref: '#/components/schemas/DisparadorEjecucionScraping'
+        estado:
+          $ref: '#/components/schemas/EstadoEjecucionScraping'
+        jugadoresProcesados:
+          type: integer
+          minimum: 0
+          example: 1774
+        errores:
+          type: integer
+          minimum: 0
+          example: 12
+
+    ContadoresEjecucionesIngestion:
+      type: object
+      required:
+        - exitosas
+        - parciales
+        - fallidas
+        - recuperadasAtasco
+        - enProgreso
+        - incidentesTotales
+      properties:
+        exitosas:
+          type: integer
+          minimum: 0
+          example: 4
+        parciales:
+          type: integer
+          minimum: 0
+          example: 1
+        fallidas:
+          type: integer
+          minimum: 0
+          example: 0
+        recuperadasAtasco:
+          type: integer
+          minimum: 0
+          example: 0
+        enProgreso:
+          type: integer
+          minimum: 0
+          example: 0
+        incidentesTotales:
+          type: integer
+          minimum: 0
+          example: 2
+
+    SaludProgramacionSemanal:
+      type: object
+      required:
+        - estado
+        - cicloDias
+        - toleranciaDias
+        - umbralVencimientoDias
+        - diasDesdeUltimaExitosa
+        - ultimaEjecucionProgramada
+        - mensaje
+      properties:
+        estado:
+          $ref: '#/components/schemas/EstadoSaludProgramacion'
+        cicloDias:
+          type: integer
+          example: 7
+        toleranciaDias:
+          type: integer
+          example: 1
+        umbralVencimientoDias:
+          type: integer
+          example: 8
+        diasDesdeUltimaExitosa:
+          type: number
+          nullable: true
+          example: 1.8
+        ultimaEjecucionProgramada:
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/ResumenUltimaEjecucion'
+        mensaje:
+          type: string
+          example: La última ejecución programada finalizó en estado parcial (1 liga rechazada: FL1).
+
+    ResumenObservabilidadIngestionResponse:
+      type: object
+      required:
+        - contadores
+        - ultimaEjecucion
+        - saludProgramacion
+        - resumenLigas
+        - incidentesPorLiga
+        - ultimaEjecucionConLigasId
+        - generadoEn
+      properties:
+        contadores:
+          $ref: '#/components/schemas/ContadoresEjecucionesIngestion'
+        ultimaEjecucion:
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/ResumenUltimaEjecucion'
+        saludProgramacion:
+          $ref: '#/components/schemas/SaludProgramacionSemanal'
+        resumenLigas:
+          type: array
+          items:
+            $ref: '#/components/schemas/ResumenLigaEjecucion'
+        incidentesPorLiga:
+          type: object
+          additionalProperties:
+            type: integer
+            minimum: 0
+          example:
+            PL: 0
+            PD: 0
+            SA: 0
+            BL1: 0
+            FL1: 1
+            GLOBAL: 1
+        ultimaEjecucionConLigasId:
+          type: string
+          format: uuid
+          nullable: true
+        generadoEn:
+          type: string
+          format: date-time
+
+    EjecucionScrapingItemResponse:
+      type: object
+      required:
+        - id
+        - inicio
+        - fin
+        - estado
+        - jugadoresProcesados
+        - errores
+      properties:
+        id:
+          type: string
+          format: uuid
+        inicio:
+          type: string
+          format: date-time
+        fin:
+          type: string
+          format: date-time
+          nullable: true
+        ultimoLatido:
+          type: string
+          format: date-time
+        disparador:
+          $ref: '#/components/schemas/DisparadorEjecucionScraping'
+        estado:
+          $ref: '#/components/schemas/EstadoEjecucionScraping'
+        jugadoresProcesados:
+          type: integer
+        errores:
+          type: integer
+        resumenLigas:
+          type: array
+          items:
+            $ref: '#/components/schemas/ResumenLigaEjecucion'
+
+paths:
+  /observability/ingestion:
+    get:
+      tags:
+        - Observabilidad
+      summary: Obtener resumen persistido de observabilidad del pipeline de ingestión (Solo ADMIN)
+      description: >
+        Devuelve contadores históricos acumulados, resumen de la última ejecución,
+        estado de salud de la programación semanal (ciclo de 7 días + 1 día de tolerancia)
+        y desglose estructurado por liga, leídos directamente desde PostgreSQL para
+        reflejar ejecuciones programadas en procesos efímeros y sobrevivir reinicios.
+      security:
+        - bearer: []
+      responses:
+        '200':
+          description: Resumen de observabilidad del pipeline de ingestión.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResumenObservabilidadIngestionResponse'
+        '401':
+          description: No autenticado o sesión expirada/cuenta inactiva.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorRespuestaHttp'
+        '403':
+          description: Acceso denegado. Usuario autenticado sin rol ADMIN.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorRespuestaHttp'
+
+  /metrics:
+    get:
+      tags:
+        - Observabilidad
+      summary: Obtener métricas en formato estándar de Prometheus (Solo ADMIN)
+      description: >
+        Antes de serializar el registro Prometheus, ejecuta los hooks de sincronización
+        desde PostgreSQL (TTL corto + singleflight) para asegurar que las series
+        scraping_executions_total{estado="exitoso|parcial|fallido|recuperada_atasco"},
+        scraping_execution_duration_seconds{liga}, scraping_player_match_rate{liga} y
+        scraping_incidents_total{liga} reflejen las ejecuciones persistidas.
+      security:
+        - bearer: []
+      responses:
+        '200':
+          description: Métricas Prometheus en texto plano (text/plain; version=0.0.4).
+          content:
+            text/plain:
+              schema:
+                type: string
+        '401':
+          description: No autenticado.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorRespuestaHttp'
+        '403':
+          description: Acceso denegado (requiere rol ADMIN).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorRespuestaHttp'
+
+  /scraping/ejecuciones:
+    get:
+      tags:
+        - Scraping
+      summary: Listar ejecuciones del pipeline de scraping (paginado, retrocompatible)
+      security:
+        - bearer: []
+      parameters:
+        - name: pagina
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 1
+        - name: limite
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 10
+      responses:
+        '200':
+          description: Listado paginado con campos aditivos disparador, ultimoLatido y resumenLigas.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - datos
+                  - total
+                  - pagina
+                  - limite
+                properties:
+                  datos:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/EjecucionScrapingItemResponse'
+                  total:
+                    type: integer
+                  pagina:
+                    type: integer
+                  limite:
+                    type: integer
+        '401':
+          description: No autenticado.
+
+  /scraping/ejecuciones/{id}:
+    get:
+      tags:
+        - Scraping
+      summary: Obtener detalle completo de una ejecución de scraping (retrocompatible)
+      security:
+        - bearer: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Detalle de ejecución incluyendo resumenLigas y detalle de incidencias.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/EjecucionScrapingItemResponse'
+                  - type: object
+                    properties:
+                      detalle:
+                        type: array
+                        items:
+                          type: object
+        '401':
+          description: No autenticado.
+        '404':
+          description: Ejecución no encontrada.
