@@ -10,6 +10,64 @@ import {
 import { RedisHealthIndicator } from './indicators/redis-health.indicator';
 import { FootballDataHealthIndicator } from './indicators/football-data-health.indicator';
 
+const HEALTH_INDICATOR_DETAIL_SCHEMA = {
+  type: 'object',
+  required: ['status'],
+  properties: {
+    status: { type: 'string', enum: ['up', 'down'] },
+    message: { type: 'string', description: 'Motivo descriptivo cuando status es down.' },
+    httpStatus: {
+      type: 'integer',
+      description: 'Código HTTP observado en la sonda externa (cuando aplica).',
+    },
+    mode: {
+      type: 'string',
+      description: 'Modo operativo especial (por ejemplo, disabled para Redis deshabilitado).',
+    },
+    bytes: {
+      type: 'integer',
+      description: 'Consumo de memoria en bytes (en sonda liveness).',
+    },
+  },
+};
+
+const READINESS_HEALTH_CHECK_RESULT_SCHEMA = {
+  type: 'object',
+  required: ['status', 'details'],
+  properties: {
+    status: { type: 'string', enum: ['ok', 'error', 'shutting_down'] },
+    info: { type: 'object', additionalProperties: HEALTH_INDICATOR_DETAIL_SCHEMA },
+    error: { type: 'object', additionalProperties: HEALTH_INDICATOR_DETAIL_SCHEMA },
+    details: {
+      type: 'object',
+      required: ['database', 'redis', 'footballData'],
+      properties: {
+        database: HEALTH_INDICATOR_DETAIL_SCHEMA,
+        redis: HEALTH_INDICATOR_DETAIL_SCHEMA,
+        footballData: HEALTH_INDICATOR_DETAIL_SCHEMA,
+      },
+    },
+  },
+};
+
+const LIVENESS_HEALTH_CHECK_RESULT_SCHEMA = {
+  type: 'object',
+  required: ['status', 'details'],
+  properties: {
+    status: { type: 'string', enum: ['ok', 'error', 'shutting_down'] },
+    info: { type: 'object', additionalProperties: HEALTH_INDICATOR_DETAIL_SCHEMA },
+    error: { type: 'object', additionalProperties: HEALTH_INDICATOR_DETAIL_SCHEMA },
+    details: {
+      type: 'object',
+      required: ['memory_heap', 'memory_rss'],
+      properties: {
+        memory_heap: HEALTH_INDICATOR_DETAIL_SCHEMA,
+        memory_rss: HEALTH_INDICATOR_DETAIL_SCHEMA,
+      },
+    },
+  },
+};
+
 @ApiTags('Observabilidad')
 @Controller('health')
 export class HealthController {
@@ -22,19 +80,23 @@ export class HealthController {
   ) {}
 
   @Get('ready')
-  @HealthCheck()
+  @HealthCheck({ swaggerDocumentation: false })
   @ApiOperation({
     summary: 'Sonda de preparación (Readiness Probe)',
     description:
-      'Verifica la disponibilidad operativa de todas las dependencias críticas requeridas para procesar tráfico: base de datos PostgreSQL, caché Redis y la API externa Football-Data.org.',
+      'Verifica la disponibilidad operativa de todas las dependencias críticas requeridas para procesar tráfico: base de datos PostgreSQL, caché Redis y la API externa Football-Data.org. Tanto en HTTP 200 como en HTTP 503 preserva intacto el objeto HealthCheckResult con el desglose individual por dependencia.',
   })
   @ApiResponse({
     status: 200,
-    description: 'Todas las dependencias críticas están disponibles. La instancia está lista para recibir tráfico.',
+    description:
+      'Todas las dependencias críticas están disponibles. La instancia está lista para recibir tráfico.',
+    schema: READINESS_HEALTH_CHECK_RESULT_SCHEMA,
   })
   @ApiResponse({
     status: 503,
-    description: 'Al menos una dependencia crítica no está disponible o excedió el tiempo límite de espera.',
+    description:
+      'Al menos una dependencia crítica no está disponible o excedió el tiempo límite de espera. Preserva el desglose individual de todas las dependencias evaluadas.',
+    schema: READINESS_HEALTH_CHECK_RESULT_SCHEMA,
   })
   checkReadiness(): Promise<HealthCheckResult> {
     return this.health.check([
@@ -45,19 +107,23 @@ export class HealthController {
   }
 
   @Get('live')
-  @HealthCheck()
+  @HealthCheck({ swaggerDocumentation: false })
   @ApiOperation({
     summary: 'Sonda de vivacidad (Liveness Probe)',
     description:
-      'Verifica si el proceso Node.js se encuentra en un estado saludable y recuperable, evaluando que el consumo de memoria Heap no supere 300 MB y el RSS no supere 1 GB.',
+      'Verifica si el proceso Node.js se encuentra en un estado saludable y recuperable, evaluando que el consumo de memoria Heap no supere 300 MB y el RSS no supere 1 GB. Preserva el objeto HealthCheckResult en HTTP 200 y 503.',
   })
   @ApiResponse({
     status: 200,
-    description: 'El proceso se encuentra saludable y dentro de los límites de memoria permitidos.',
+    description:
+      'El proceso se encuentra saludable y dentro de los límites de memoria permitidos.',
+    schema: LIVENESS_HEALTH_CHECK_RESULT_SCHEMA,
   })
   @ApiResponse({
     status: 503,
-    description: 'El proceso ha superado los umbrales de memoria Heap o RSS y requiere reinicio por parte del orquestador.',
+    description:
+      'El proceso ha superado los umbrales de memoria Heap o RSS y preserva el detalle individual de memory_heap y memory_rss.',
+    schema: LIVENESS_HEALTH_CHECK_RESULT_SCHEMA,
   })
   checkLiveness(): Promise<HealthCheckResult> {
     const HEAP_THRESHOLD_BYTES = 300 * 1024 * 1024; // 300 MB

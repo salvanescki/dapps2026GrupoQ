@@ -115,7 +115,8 @@ export class ScrapingController {
   @ApiQuery({ name: 'pagina', required: false, example: 1 })
   @ApiResponse({
     status: 200,
-    description: 'Historial de ejecuciones obtenido correctamente.',
+    description:
+      'Historial de ejecuciones obtenido correctamente (incluye campos aditivos disparador, ultimoLatido y resumenLigas).',
   })
   async listarEjecuciones(
     @Query('limite') limite?: number,
@@ -129,9 +130,12 @@ export class ScrapingController {
         id: e.id,
         inicio: e.inicio,
         fin: e.fin,
+        ultimoLatido: e.ultimoLatido,
+        disparador: e.disparador,
         estado: e.estado,
         jugadoresProcesados: e.jugadoresProcesados,
         errores: e.errores,
+        resumenLigas: e.resumenLigas,
       })),
       total: resultado.total,
       pagina: pag,
@@ -146,12 +150,13 @@ export class ScrapingController {
   @ApiOperation({
     summary: 'Obtener detalle de una ejecución de scraping',
     description:
-      'Retorna el detalle completo de una corrida incluyendo lista de errores individuales.',
+      'Retorna el detalle completo de una corrida incluyendo disparador, último latido, resumen estructurado por liga y lista de errores individuales.',
   })
   @ApiParam({ name: 'id', description: 'ID de la ejecución (UUID)' })
   @ApiResponse({
     status: 200,
-    description: 'Detalle de ejecución obtenido correctamente.',
+    description:
+      'Detalle de ejecución obtenido correctamente (incluye disparador, ultimoLatido, resumenLigas y detalle).',
   })
   @ApiResponse({
     status: 404,
@@ -166,9 +171,12 @@ export class ScrapingController {
       id: ejecucion.id,
       inicio: ejecucion.inicio,
       fin: ejecucion.fin,
+      ultimoLatido: ejecucion.ultimoLatido,
+      disparador: ejecucion.disparador,
       estado: ejecucion.estado,
       jugadoresProcesados: ejecucion.jugadoresProcesados,
       errores: ejecucion.errores,
+      resumenLigas: ejecucion.resumenLigas,
       detalle: ejecucion.detalle,
     };
   }

@@ -204,7 +204,7 @@ describe('ScrapingService (Unit Tests)', () => {
     await service.onModuleInit();
 
     expect(mockEjecucionRepo.guardar).toHaveBeenCalled();
-    expect(ejecucionHuerfana.estado).toBe('fallido');
+    expect(ejecucionHuerfana.estado).toBe('recuperada_atasco');
     expect(ejecucionHuerfana.fin).toBeDefined();
   });
 
@@ -221,7 +221,7 @@ describe('ScrapingService (Unit Tests)', () => {
 
     const nuevaEjecucion = await service.ejecutarPipeline('manual');
 
-    expect(ejecucionVencida.estado).toBe('fallido');
+    expect(ejecucionVencida.estado).toBe('recuperada_atasco');
     expect(nuevaEjecucion).toBeDefined();
     expect(nuevaEjecucion.id).not.toBe('vencida-1');
   });

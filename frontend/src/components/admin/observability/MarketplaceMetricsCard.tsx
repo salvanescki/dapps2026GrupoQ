@@ -1,5 +1,9 @@
 import React from 'react';
 import { MetricaDeMarketplace } from '../../../types/observability.types';
+import {
+  construirDatosGraficoOrdenes,
+  esCombinacionOrdenValida,
+} from '../../../utils/formato-observabilidad';
 import { ChartContainer, ChartTooltip, ChartTooltipContent } from '../../ui/chart';
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid } from 'recharts';
 
@@ -19,10 +23,14 @@ export const MarketplaceMetricsCard: React.FC<MarketplaceMetricsCardProps> = ({
   marketplace,
   error,
 }) => {
-  const chartData = (marketplace?.ordenesDesglose || []).map((o) => ({
-    etiqueta: `${o.tipo === 'compra' ? 'Compra' : 'Venta'} (${o.mercado})`,
-    cantidad: o.cantidad,
-  }));
+  const ordenesDesglose = marketplace?.ordenesDesglose || [];
+  const chartData = construirDatosGraficoOrdenes(ordenesDesglose);
+  const tieneOrdenesInvalidas = ordenesDesglose.some(
+    (o) => !esCombinacionOrdenValida(o.tipo, o.mercado)
+  );
+  const totalOrdenesMostrado = tieneOrdenesInvalidas
+    ? chartData.reduce((acc, item) => acc + item.cantidad, 0)
+    : marketplace?.ordenesTotales || 0;
 
   return (
     <div className="metric-card">
@@ -47,18 +55,6 @@ export const MarketplaceMetricsCard: React.FC<MarketplaceMetricsCardProps> = ({
         <div className="metric-stat-item">
           <div className="metric-stat-label">Transacciones</div>
           <div className="metric-stat-value">{marketplace?.transaccionesTotales || 0}</div>
-          {marketplace?.transaccionesDesglose && marketplace.transaccionesDesglose.length > 0 && (
-            <small
-              style={{
-                color: 'var(--text-secondary)',
-                display: 'block',
-                marginTop: '0.25rem',
-                fontSize: '0.75rem',
-              }}
-            >
-              {marketplace.transaccionesDesglose.map((t) => `${t.mercado}: ${t.cantidad}`).join(' · ')}
-            </small>
-          )}
         </div>
 
         <div className="metric-stat-item">
@@ -84,7 +80,7 @@ export const MarketplaceMetricsCard: React.FC<MarketplaceMetricsCardProps> = ({
       {/* Gráfico de barras de órdenes */}
       <div>
         <h3 className="metric-stat-label" style={{ marginBottom: '0.75rem' }}>
-          Distribución de Órdenes Creadas ({marketplace?.ordenesTotales || 0} totales)
+          Distribución de Órdenes Creadas ({totalOrdenesMostrado} totales)
         </h3>
         {chartData.length > 0 ? (
           <ChartContainer config={chartConfig} altura={220}>
