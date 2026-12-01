@@ -186,7 +186,10 @@ export const ScrapingMetricsCard: React.FC<ScrapingMetricsCardProps> = ({ ingest
           Rendimiento y Asociación por Liga
         </h3>
         {ligas.length > 0 ? (
-          <div className="metric-stat-group">
+          <div
+            className="metric-stat-group"
+            style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(195px, 1fr))' }}
+          >
             {ligas.map((liga) => {
               const detalleLiga = resumenPorLiga.get(liga);
               const duracion = detalleLiga?.duracionSegundos ?? ingestion?.duracionPorLiga[liga];
@@ -198,45 +201,61 @@ export const ScrapingMetricsCard: React.FC<ScrapingMetricsCardProps> = ({ ingest
                   : ingestion?.incidentesPorLiga?.[liga];
 
               return (
-                <div key={liga} className="metric-stat-item">
+                <div
+                  key={liga}
+                  className="metric-stat-item"
+                  style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem' }}
+                >
                   <div
                     style={{
                       display: 'flex',
                       justifyContent: 'space-between',
                       alignItems: 'center',
-                      marginBottom: '0.25rem',
                       gap: '0.5rem',
                     }}
                   >
-                    <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
+                    <span
+                      style={{
+                        fontWeight: 600,
+                        color: 'var(--text-primary)',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
                       {liga === 'GLOBAL' ? 'Global' : `Liga ${liga}`}
                     </span>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                      {detalleLiga && (
-                        <span
-                          style={{
-                            fontSize: '0.7rem',
-                            fontWeight: 600,
-                            color: obtenerColorEstadoLiga(detalleLiga.estado),
-                          }}
-                        >
-                          {formatearEstadoLigaIngestion(detalleLiga.estado)}
-                        </span>
-                      )}
-                      <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
+                    {detalleLiga ? (
+                      <span
+                        style={{
+                          fontSize: '0.7rem',
+                          fontWeight: 600,
+                          color: obtenerColorEstadoLiga(detalleLiga.estado),
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {formatearEstadoLigaIngestion(detalleLiga.estado)}
+                      </span>
+                    ) : (
+                      <span
+                        style={{
+                          fontSize: '0.75rem',
+                          color: 'var(--text-secondary)',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
                         {duracion !== undefined ? `${duracion.toFixed(2)} s` : '-'}
                       </span>
-                    </div>
+                    )}
                   </div>
                   <div
                     style={{
                       display: 'flex',
                       justifyContent: 'space-between',
                       alignItems: 'center',
-                      fontSize: '0.875rem',
+                      gap: '0.5rem',
+                      fontSize: '0.85rem',
                     }}
                   >
-                    <div>
+                    <div style={{ whiteSpace: 'nowrap' }}>
                       Match:{' '}
                       <strong
                         style={{
@@ -249,23 +268,38 @@ export const ScrapingMetricsCard: React.FC<ScrapingMetricsCardProps> = ({ ingest
                         {matchRate !== undefined ? `${matchRate.toFixed(2)}%` : '-'}
                       </strong>
                     </div>
-                    {incidentes !== undefined && (
-                      <span
-                        style={{
-                          fontSize: '0.75rem',
-                          color:
-                            incidentes > 0 ? 'var(--color-red-400)' : 'var(--text-secondary)',
-                        }}
-                      >
-                        {incidentes} inc.
-                      </span>
-                    )}
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '0.5rem',
+                        fontSize: '0.75rem',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      {detalleLiga && (
+                        <span style={{ color: 'var(--text-secondary)' }}>
+                          {duracion !== undefined ? `${duracion.toFixed(2)} s` : '-'}
+                        </span>
+                      )}
+                      {incidentes !== undefined && (
+                        <span
+                          style={{
+                            color:
+                              incidentes > 0 ? 'var(--color-red-400)' : 'var(--text-secondary)',
+                          }}
+                        >
+                          {incidentes} inc.
+                        </span>
+                      )}
+                    </div>
                   </div>
                   {detalleLiga?.motivo && (
                     <div
                       style={{
-                        marginTop: '0.35rem',
+                        marginTop: '0.1rem',
                         fontSize: '0.75rem',
+                        lineHeight: 1.35,
                         color: 'var(--color-amber-400)',
                       }}
                     >
