@@ -12,5 +12,6 @@ export interface EstructuraCompeticionWhoScored {
   etapa: string;
   temporadaEtiqueta?: string;
   equipos: EquipoWhoScoredDescubierto[];
+  bloqueoDetectado?: boolean;
+  motivoBloqueo?: string | null;
 }
-

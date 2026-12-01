@@ -1,4 +1,4 @@
-import { Controller, Get, Res, UseGuards } from '@nestjs/common';
+import { Controller, Get, Optional, Res, UseGuards } from '@nestjs/common';
 import {
   ApiBearerAuth,
   ApiOperation,
@@ -11,6 +11,7 @@ import { Response } from 'express';
 import { JwtAuthGuard } from '../../auth/jwt-auth.guard';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { RolesGuard } from '../../common/guards/roles.guard';
+import { AppMetricsService } from '../services/app-metrics.service';
 
 @ApiTags('Observabilidad')
 @ApiBearerAuth()
@@ -18,6 +19,11 @@ import { RolesGuard } from '../../common/guards/roles.guard';
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Roles('ADMIN')
 export class MetricsController extends PrometheusController {
+  constructor(
+    @Optional() private readonly appMetricsService?: AppMetricsService,
+  ) {
+    super();
+  }
   @Get()
   @ApiOperation({
     summary: 'Obtener métricas en formato estándar de Prometheus (Solo ADMIN)',
@@ -90,7 +96,8 @@ export class MetricsController extends PrometheusController {
       },
     },
   })
-  index(@Res({ passthrough: true }) response: Response): Promise<string> {
+  async index(@Res({ passthrough: true }) response: Response): Promise<string> {
+    await this.appMetricsService?.runPreScrapeHooks();
     return super.index(response);
   }
 }

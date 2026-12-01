@@ -1,12 +1,17 @@
 import {
   DesgloseOrdenes,
   DesgloseTransacciones,
+  DisparadorEjecucionIngestion,
+  EstadoEjecucionIngestion,
+  EstadoLigaIngestion,
+  EstadoSaludProgramacionIngestion,
   MetricasCompletas,
   MetricaDeMarketplace,
   MetricaDeCotizaciones,
   MetricaDeIngestion,
   MetricaDeIntegracionYCache,
   MetricaDeRuntimeNode,
+  ResumenIngestionApiResponse,
 } from '../types/observability.types';
 import { PrometheusSample, extractSingleMetricValue, sumMetricValues } from './prometheus-parser';
 
@@ -355,4 +360,123 @@ export function procesarMetricasPrometheus(samples: PrometheusSample[]): Metrica
     integracionYCache: construirMetricasIntegracionYCache(samples),
     runtime: construirMetricasRuntime(samples),
   };
+}
+
+export function fusionarMetricasIngestion(
+  ingestionPrometheus: MetricaDeIngestion | null,
+  resumenPersistido: ResumenIngestionApiResponse | null
+): MetricaDeIngestion {
+  const base: MetricaDeIngestion = ingestionPrometheus ?? {
+    ejecucionesExitosas: 0,
+    ejecucionesFallidas: 0,
+    ejecucionesRecuperadas: 0,
+    duracionPorLiga: {},
+    tasaAsociacionPorLiga: {},
+    incidentesTotales: 0,
+    incidentesPorLiga: {},
+  };
+
+  if (!resumenPersistido) {
+    return base;
+  }
+
+  const tieneResumenLigas =
+    Array.isArray(resumenPersistido.resumenLigas) && resumenPersistido.resumenLigas.length > 0;
+
+  const duracionPorLiga: Record<string, number> = tieneResumenLigas
+    ? Object.fromEntries(
+        resumenPersistido.resumenLigas.map((item) => [item.liga, item.duracionSegundos])
+      )
+    : { ...base.duracionPorLiga };
+
+  const tasaAsociacionPorLiga: Record<string, number> = tieneResumenLigas
+    ? Object.fromEntries(
+        resumenPersistido.resumenLigas.map((item) => [item.liga, item.tasaAsociacion])
+      )
+    : { ...base.tasaAsociacionPorLiga };
+
+  const incidentesPersistidos = resumenPersistido.incidentesPorLiga ?? {};
+  const incidentesPorLiga: Record<string, number> =
+    Object.keys(incidentesPersistidos).length > 0
+      ? { ...incidentesPersistidos }
+      : tieneResumenLigas
+        ? Object.fromEntries(
+            resumenPersistido.resumenLigas.map((item) => [item.liga, item.incidentes])
+          )
+        : { ...(base.incidentesPorLiga ?? {}) };
+
+  return {
+    ejecucionesExitosas: resumenPersistido.contadores.exitosas,
+    ejecucionesParciales: resumenPersistido.contadores.parciales,
+    ejecucionesFallidas: resumenPersistido.contadores.fallidas,
+    ejecucionesRecuperadas: resumenPersistido.contadores.recuperadasAtasco,
+    duracionPorLiga,
+    tasaAsociacionPorLiga,
+    incidentesTotales: resumenPersistido.contadores.incidentesTotales,
+    incidentesPorLiga,
+    ultimaEjecucion: resumenPersistido.ultimaEjecucion,
+    saludProgramacion: resumenPersistido.saludProgramacion,
+    resumenLigas: resumenPersistido.resumenLigas,
+  };
+}
+
+export function formatearDisparadorIngestion(disparador: DisparadorEjecucionIngestion): string {
+  switch (disparador) {
+    case 'programado':
+      return 'Programado';
+    case 'manual':
+      return 'Manual';
+    case 'independiente':
+      return 'Independiente';
+    default:
+      return disparador;
+  }
+}
+
+export function formatearEstadoEjecucionIngestion(estado: EstadoEjecucionIngestion): string {
+  switch (estado) {
+    case 'en_progreso':
+      return 'En progreso';
+    case 'exitoso':
+      return 'Exitoso';
+    case 'parcial':
+      return 'Parcial';
+    case 'fallido':
+      return 'Fallido';
+    case 'recuperada_atasco':
+      return 'Recuperada por atasco';
+    default:
+      return estado;
+  }
+}
+
+export function formatearEstadoSaludProgramacion(
+  estado: EstadoSaludProgramacionIngestion
+): { etiqueta: string; claseBadge: string; esAlerta: boolean } {
+  switch (estado) {
+    case 'al_dia':
+      return { etiqueta: 'Al día', claseBadge: 'ok', esAlerta: false };
+    case 'degradado':
+      return { etiqueta: 'Degradado', claseBadge: 'degraded', esAlerta: true };
+    case 'fallido':
+      return { etiqueta: 'Fallido', claseBadge: 'error', esAlerta: true };
+    case 'vencido':
+      return { etiqueta: 'Vencido', claseBadge: 'error', esAlerta: true };
+    case 'sin_ejecuciones':
+    default:
+      return { etiqueta: 'Sin ejecuciones', claseBadge: 'neutral', esAlerta: false };
+  }
+}
+
+export function formatearEstadoLigaIngestion(estado: EstadoLigaIngestion): string {
+  switch (estado) {
+    case 'aprobada':
+      return 'Aprobada';
+    case 'rechazada':
+      return 'Rechazada';
+    case 'fallida':
+      return 'Fallida';
+    default:
+      return estado;
+  }
 }

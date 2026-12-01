@@ -1704,9 +1704,17 @@
               "script": {
                 "exec": [
                   "pm.test('Status 200 OK', () => pm.response.to.have.status(200));",
-                  "pm.test('Estructura paginada de ejecuciones', () => {",
+                  "pm.test('Estructura paginada de ejecuciones con metadatos aditivos de observabilidad', () => {",
                   "  const json = pm.response.json();",
                   "  pm.expect(json).to.be.an('object');",
+                  "  pm.expect(json).to.have.property('datos').that.is.an('array');",
+                  "  if (json.datos.length > 0) {",
+                  "    const primera = json.datos[0];",
+                  "    pm.expect(primera).to.have.property('disparador');",
+                  "    pm.expect(primera).to.have.property('ultimoLatido');",
+                  "    pm.expect(primera).to.have.property('resumenLigas').that.is.an('array');",
+                  "    pm.collectionVariables.set('id', primera.id);",
+                  "  }",
                   "});"
                 ]
               }
@@ -1742,6 +1750,55 @@
                   "key": "limite",
                   "value": "10"
                 }
+              ]
+            }
+          }
+        },
+        {
+          "name": "GET Detalle Ejecución Scraping",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Status 200 OK o 404 Not Found', () => {",
+                  "  pm.expect([200, 404]).to.include(pm.response.code);",
+                  "});",
+                  "if (pm.response.code === 200) {",
+                  "  pm.test('Detalle incluye disparador, ultimoLatido, resumenLigas y detalle', () => {",
+                  "    const json = pm.response.json();",
+                  "    pm.expect(json).to.have.property('id');",
+                  "    pm.expect(json).to.have.property('disparador');",
+                  "    pm.expect(json).to.have.property('ultimoLatido');",
+                  "    pm.expect(json).to.have.property('resumenLigas').that.is.an('array');",
+                  "    pm.expect(json).to.have.property('detalle').that.is.an('array');",
+                  "  });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{admin_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "url": {
+              "raw": "{{base_url}}/scraping/ejecuciones/{{id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "scraping",
+                "ejecuciones",
+                "{{id}}"
               ]
             }
           }
@@ -2098,6 +2155,130 @@
               ]
             },
             "description": "Verifica que GET /metrics con token Bearer válido de usuario estándar (rol USUARIO) rechaza con HTTP 403 Forbidden en español y cero datos de métricas."
+          }
+        },
+        {
+          "name": "GET Resumen de Ingestión y Scraping (/observability/ingestion)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test(\"Status 200 OK\", () => {",
+                  "  pm.response.to.have.status(200);",
+                  "});",
+                  "pm.test(\"Devuelve contadores, ultimaEjecucion, saludProgramacion y resumenLigas\", () => {",
+                  "  const json = pm.response.json();",
+                  "  pm.expect(json).to.have.property(\"contadores\").that.is.an(\"object\");",
+                  "  pm.expect(json.contadores).to.have.all.keys(\"exitosas\", \"parciales\", \"fallidas\", \"recuperadasAtasco\", \"enProgreso\", \"incidentesTotales\");",
+                  "  pm.expect(json).to.have.property(\"ultimaEjecucion\");",
+                  "  pm.expect(json).to.have.property(\"saludProgramacion\").that.is.an(\"object\");",
+                  "  pm.expect(json.saludProgramacion).to.have.property(\"estado\");",
+                  "  pm.expect(json.saludProgramacion).to.have.property(\"umbralVencimientoDias\", 8);",
+                  "  pm.expect(json).to.have.property(\"resumenLigas\").that.is.an(\"array\");",
+                  "  pm.expect(json).to.have.property(\"incidentesPorLiga\").that.is.an(\"object\");",
+                  "  pm.expect(json).to.have.property(\"generadoEn\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{admin_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/observability/ingestion",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "observability",
+                "ingestion"
+              ]
+            },
+            "description": "Obtener resumen persistido de observabilidad del pipeline de ingestión y scraping (Solo ADMIN): contadores históricos, última ejecución, salud semanal (7+1 días) y desglose por liga."
+          }
+        },
+        {
+          "name": "GET Resumen de Ingestión sin token (-> 401)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test(\"Status 401 Unauthorized\", () => {",
+                  "  pm.response.to.have.status(401);",
+                  "});",
+                  "pm.test(\"Devuelve contrato estándar ErrorRespuestaHttp en español\", () => {",
+                  "  const json = pm.response.json();",
+                  "  pm.expect(json.codigoEstado).to.eql(401);",
+                  "  pm.expect(json.mensaje).to.be.a(\"string\").and.not.be.empty;",
+                  "  pm.expect(json.marcaDeTiempo).to.be.a(\"string\").and.not.be.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/observability/ingestion",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "observability",
+                "ingestion"
+              ]
+            },
+            "description": "Verifica que GET /observability/ingestion sin credenciales rechaza con HTTP 401 Unauthorized."
+          }
+        },
+        {
+          "name": "GET Resumen de Ingestión sin rol ADMIN (-> 403)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test(\"Status 403 Forbidden\", () => {",
+                  "  pm.response.to.have.status(403);",
+                  "});",
+                  "pm.test(\"Devuelve contrato estándar ErrorRespuestaHttp en español\", () => {",
+                  "  const json = pm.response.json();",
+                  "  pm.expect(json.codigoEstado).to.eql(403);",
+                  "  pm.expect(json.mensaje).to.be.a(\"string\").and.not.be.empty;",
+                  "  pm.expect(json.marcaDeTiempo).to.be.a(\"string\").and.not.be.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{trader1_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/observability/ingestion",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "observability",
+                "ingestion"
+              ]
+            },
+            "description": "Verifica que GET /observability/ingestion con rol USUARIO rechaza con HTTP 403 Forbidden."
           }
         },
         {

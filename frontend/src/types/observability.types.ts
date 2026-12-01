@@ -78,14 +78,89 @@ export interface MetricaDeCotizaciones {
   estrategiaActiva: string;
 }
 
+export type EstadoEjecucionIngestion =
+  | 'en_progreso'
+  | 'exitoso'
+  | 'parcial'
+  | 'fallido'
+  | 'recuperada_atasco';
+
+export type DisparadorEjecucionIngestion = 'programado' | 'manual' | 'independiente';
+
+export type EstadoLigaIngestion = 'aprobada' | 'rechazada' | 'fallida';
+
+export type EstadoSaludProgramacionIngestion =
+  | 'al_dia'
+  | 'degradado'
+  | 'fallido'
+  | 'vencido'
+  | 'sin_ejecuciones';
+
+export interface ResumenLigaIngestion {
+  liga: string;
+  estado: EstadoLigaIngestion;
+  duracionSegundos: number;
+  descubiertos: number;
+  deduplicados: number;
+  asociados: number;
+  descartados: number;
+  tasaAsociacion: number;
+  incidentes: number;
+  motivo: string | null;
+}
+
+export interface ResumenUltimaEjecucionIngestion {
+  id: string;
+  inicio: string;
+  fin: string | null;
+  ultimoLatido: string;
+  disparador: DisparadorEjecucionIngestion;
+  estado: EstadoEjecucionIngestion;
+  jugadoresProcesados: number;
+  errores: number;
+}
+
+export interface SaludProgramacionIngestion {
+  estado: EstadoSaludProgramacionIngestion;
+  cicloDias: number;
+  toleranciaDias: number;
+  umbralVencimientoDias: number;
+  diasDesdeUltimaExitosa: number | null;
+  ultimaEjecucionProgramada: ResumenUltimaEjecucionIngestion | null;
+  mensaje: string;
+}
+
+export interface ContadoresEjecucionesIngestion {
+  exitosas: number;
+  parciales: number;
+  fallidas: number;
+  recuperadasAtasco: number;
+  enProgreso: number;
+  incidentesTotales: number;
+}
+
+export interface ResumenIngestionApiResponse {
+  contadores: ContadoresEjecucionesIngestion;
+  ultimaEjecucion: ResumenUltimaEjecucionIngestion | null;
+  saludProgramacion: SaludProgramacionIngestion;
+  resumenLigas: ResumenLigaIngestion[];
+  incidentesPorLiga: Record<string, number>;
+  ultimaEjecucionConLigasId: string | null;
+  generadoEn: string;
+}
+
 export interface MetricaDeIngestion {
   ejecucionesExitosas: number;
+  ejecucionesParciales?: number;
   ejecucionesFallidas: number;
   ejecucionesRecuperadas: number;
   duracionPorLiga: Record<string, number>;
   tasaAsociacionPorLiga: Record<string, number>;
   incidentesTotales: number;
   incidentesPorLiga?: Record<string, number>;
+  ultimaEjecucion?: ResumenUltimaEjecucionIngestion | null;
+  saludProgramacion?: SaludProgramacionIngestion | null;
+  resumenLigas?: ResumenLigaIngestion[];
 }
 
 export interface MetricaDeRuntimeNode {
@@ -131,6 +206,7 @@ export interface PanelDeObservabilidadEstado {
   errorReadiness: string | null;
   errorLiveness: string | null;
   errorMetrics: string | null;
+  errorIngestion?: string | null;
   readiness: SondaReadinessData | null;
   liveness: SondaLivenessData | null;
   metricas: MetricasCompletas | null;
