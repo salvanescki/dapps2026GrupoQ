@@ -70,7 +70,7 @@ export class FootballDataHealthIndicator extends HealthIndicator {
     }
 
     const consultaExistente = this.consultasEnVuelo.get(key);
-    if (consultaExistente) {
+    if (consultaExistente !== undefined) {
       return consultaExistente;
     }
 

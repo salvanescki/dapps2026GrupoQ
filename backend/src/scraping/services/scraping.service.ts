@@ -44,6 +44,7 @@ import { AuditAspectRegistry } from '../../observability/aspects/audit-aspect.re
 import { AuditarOperacion } from '../../observability/aspects/auditar-operacion.decorator';
 import { OrigenEventoNegocio } from '../../observability/types/audit-log.types';
 import { sanitizarTexto } from '../../observability/utils/audit-sanitizer.util';
+import { formatearValorError } from '../../common/utils/formatear-error.util';
 
 interface ResumenAuditoriaScraping {
   ejecucionId: string | null;
@@ -52,6 +53,14 @@ interface ResumenAuditoriaScraping {
   conteoIncidencias: number;
   jugadoresProcesados: number;
   errores: number;
+}
+
+interface ContextoPipelineScraping {
+  ejecucion: EjecucionScraping;
+  resumenAuditoria: ResumenAuditoriaScraping;
+  totalConMinutosGlobal: number;
+  ligasAprobadas: number;
+  primerErrorCritico: unknown;
 }
 
 function mapearOrigenScraping(trigger?: string): OrigenEventoNegocio {
@@ -73,6 +82,36 @@ function calcularPromedioTasas(tasas: number[]): number | null {
   if (!tasas || tasas.length === 0) return null;
   const suma = tasas.reduce((acc, v) => acc + v, 0);
   return Number((suma / tasas.length).toFixed(2));
+}
+
+function obtenerFechaReferenciaEjecucion(
+  ejecucion: EjecucionScraping,
+): Date | null {
+  if (ejecucion.ultimoLatido instanceof Date) {
+    return ejecucion.ultimoLatido;
+  }
+  if (ejecucion.inicio instanceof Date) {
+    return ejecucion.inicio;
+  }
+  return null;
+}
+
+function resolverMotivoRechazoAuditoriaLiga(
+  meta: Record<string, unknown>,
+): string | null {
+  if (meta.rechazadaPorCobertura) {
+    return (
+      (meta.motivoRechazo as string) ||
+      'Liga rechazada por cobertura insuficiente'
+    );
+  }
+  if (meta.rechazadaPorAsociacion) {
+    return (
+      (meta.motivoRechazo as string) ||
+      'Liga rechazada por baja tasa de asociación'
+    );
+  }
+  return null;
 }
 
 export interface ResultadoAsociacionLocal {
@@ -149,12 +188,7 @@ export class ScrapingService implements OnModuleInit {
     if (typeof ejecucion.estaExpirada === 'function') {
       return ejecucion.estaExpirada(staleTimeoutMs);
     }
-    const refFecha =
-      ejecucion.ultimoLatido instanceof Date
-        ? ejecucion.ultimoLatido
-        : ejecucion.inicio instanceof Date
-          ? ejecucion.inicio
-          : null;
+    const refFecha = obtenerFechaReferenciaEjecucion(ejecucion);
     if (!refFecha) {
       return true;
     }
@@ -256,6 +290,29 @@ export class ScrapingService implements OnModuleInit {
     }
   }
 
+  private async persistirEjecucionRecuperada(
+    enProgreso: EjecucionScraping,
+  ): Promise<void> {
+    this.logger.warn(
+      `Se detectó ejecución previa huérfana/atascada (${enProgreso.id}) expirada sin lock activo. Marcándola como recuperada_atasco...`,
+    );
+    this.cerrarEjecucionAtascada(
+      enProgreso,
+      'Ejecución interrumpida por inactividad prolongada o proceso huérfano sin lock activo',
+    );
+    await this.ejecucionRepo.guardar(enProgreso);
+    AuditAspectRegistry.getContext()?.registrarMetadatos({
+      recuperada: true,
+      ejecucionId: enProgreso.id,
+      jugadoresProcesados: enProgreso.jugadoresProcesados,
+      errores: enProgreso.errores,
+    });
+    this.metricsService?.recordScrapingExecution('recuperada_atasco');
+    this.logger.log(
+      `Ejecución huérfana ${enProgreso.id} recuperada con estado '${enProgreso.estado}'.`,
+    );
+  }
+
   @AuditarOperacion({
     evento: 'SCRAPING_ESTADISTICAS',
     origen: 'SISTEMA',
@@ -291,6 +348,7 @@ export class ScrapingService implements OnModuleInit {
         this.config.minJugadoresPorLiga === 0;
       const enProgresoList = await this.obtenerTodasEnProgreso();
 
+      const expiradas: EjecucionScraping[] = [];
       for (const enProgreso of enProgresoList) {
         if (
           !modoLegadoSinHeartbeat &&
@@ -301,26 +359,14 @@ export class ScrapingService implements OnModuleInit {
           );
           continue;
         }
-
-        this.logger.warn(
-          `Se detectó ejecución previa huérfana/atascada (${enProgreso.id}) expirada sin lock activo. Marcándola como recuperada_atasco...`,
-        );
-        this.cerrarEjecucionAtascada(
-          enProgreso,
-          'Ejecución interrumpida por inactividad prolongada o proceso huérfano sin lock activo',
-        );
-        await this.ejecucionRepo.guardar(enProgreso);
-        AuditAspectRegistry.getContext()?.registrarMetadatos({
-          recuperada: true,
-          ejecucionId: enProgreso.id,
-          jugadoresProcesados: enProgreso.jugadoresProcesados,
-          errores: enProgreso.errores,
-        });
-        this.metricsService?.recordScrapingExecution('recuperada_atasco');
-        this.logger.log(
-          `Ejecución huérfana ${enProgreso.id} recuperada con estado '${enProgreso.estado}'.`,
-        );
+        expiradas.push(enProgreso);
       }
+
+      await Promise.all(
+        expiradas.map((enProgreso) =>
+          this.persistirEjecucionRecuperada(enProgreso),
+        ),
+      );
     } catch (err) {
       this.logger.error(
         `Error al recuperar ejecuciones atascadas: ${sanitizarTexto((err as Error).message)}`,
@@ -582,6 +628,28 @@ export class ScrapingService implements OnModuleInit {
     return jugadores;
   }
 
+  private async recuperarEjecucionExpiradaEnInicio(
+    enProgreso: EjecucionScraping,
+  ): Promise<void> {
+    const refFecha = enProgreso.ultimoLatido ?? enProgreso.inicio;
+    const duracionMs = Date.now() - refFecha.getTime();
+    this.logger.warn(
+      `Ejecución previa ${enProgreso.id} atascada en progreso por ${Math.round(duracionMs / 60000)} min. Recuperándola con estado recuperada_atasco...`,
+    );
+    this.cerrarEjecucionAtascada(
+      enProgreso,
+      'Ejecución interrumpida o expirada por timeout (stale execution recovery)',
+    );
+    await this.ejecucionRepo.guardar(enProgreso);
+    AuditAspectRegistry.getContext()?.registrarMetadatos({
+      recuperada: true,
+      ejecucionId: enProgreso.id,
+      jugadoresProcesados: enProgreso.jugadoresProcesados,
+      errores: enProgreso.errores,
+    });
+    this.metricsService?.recordScrapingExecution('recuperada_atasco');
+  }
+
   @AuditarOperacion({
     evento: 'SCRAPING_ESTADISTICAS',
     origen: 'SISTEMA',
@@ -607,31 +675,21 @@ export class ScrapingService implements OnModuleInit {
     const enProgresoList = await this.obtenerTodasEnProgreso();
     if (enProgresoList.length === 0) return;
 
-    for (const enProgreso of enProgresoList) {
-      if (!this.estaEjecucionExpirada(enProgreso, staleTimeoutMs)) {
-        throw new ConflictException(
-          'Ya existe una ejecución de scraping en progreso.',
-        );
-      }
-
-      const refFecha = enProgreso.ultimoLatido ?? enProgreso.inicio;
-      const duracionMs = Date.now() - refFecha.getTime();
-      this.logger.warn(
-        `Ejecución previa ${enProgreso.id} atascada en progreso por ${Math.round(duracionMs / 60000)} min. Recuperándola con estado recuperada_atasco...`,
+    if (
+      enProgresoList.some(
+        (enProgreso) => !this.estaEjecucionExpirada(enProgreso, staleTimeoutMs),
+      )
+    ) {
+      throw new ConflictException(
+        'Ya existe una ejecución de scraping en progreso.',
       );
-      this.cerrarEjecucionAtascada(
-        enProgreso,
-        'Ejecución interrumpida o expirada por timeout (stale execution recovery)',
-      );
-      await this.ejecucionRepo.guardar(enProgreso);
-      AuditAspectRegistry.getContext()?.registrarMetadatos({
-        recuperada: true,
-        ejecucionId: enProgreso.id,
-        jugadoresProcesados: enProgreso.jugadoresProcesados,
-        errores: enProgreso.errores,
-      });
-      this.metricsService?.recordScrapingExecution('recuperada_atasco');
     }
+
+    await Promise.all(
+      enProgresoList.map((enProgreso) =>
+        this.recuperarEjecucionExpiradaEnInicio(enProgreso),
+      ),
+    );
   }
 
   private async extraerEstadisticasDeLiga(
@@ -803,6 +861,248 @@ export class ScrapingService implements OnModuleInit {
     return estadisticasMap;
   }
 
+  private registrarRechazoPorCobertura(params: {
+    leagueConfig: LigaScrapingConfig;
+    ejecucion: EjecucionScraping;
+    startLiga: number;
+    descubiertos: number;
+    deduplicados: number;
+    conteoIncidencias: number;
+    motivo: string | null;
+    resumenAuditoria?: ResumenAuditoriaScraping;
+  }): { aprobada: boolean; totalConMinutos: number } {
+    const {
+      leagueConfig,
+      ejecucion,
+      startLiga,
+      descubiertos,
+      deduplicados,
+      conteoIncidencias,
+      motivo,
+      resumenAuditoria,
+    } = params;
+    const durationSeconds = (Date.now() - startLiga) / 1000;
+
+    this.metricsService?.recordScrapingDuration(
+      leagueConfig.liga,
+      durationSeconds,
+    );
+    this.metricsService?.setPlayerMatchRate(leagueConfig.liga, 0);
+    this.metricsService?.recordScrapingIncident(leagueConfig.liga);
+
+    const resumenRechazada: ResumenLigaEjecucion = {
+      liga: leagueConfig.liga,
+      estado: 'rechazada',
+      duracionSegundos: durationSeconds,
+      descubiertos,
+      deduplicados,
+      asociados: 0,
+      descartados: deduplicados,
+      tasaAsociacion: 0,
+      incidentes: conteoIncidencias,
+      motivo: motivo ?? 'Liga rechazada por cobertura insuficiente',
+    };
+    ejecucion.registrarResumenLiga(resumenRechazada);
+
+    AuditAspectRegistry.getContext()?.registrarMetadatos({
+      descubiertos,
+      deduplicados,
+      asociados: 0,
+      descartados: deduplicados,
+      tasaAsociacion: 0,
+      conteoIncidencias,
+      rechazadaPorCobertura: true,
+      motivoRechazo: resumenRechazada.motivo,
+    });
+    if (resumenAuditoria) {
+      resumenAuditoria.ligasProcesadas.push(leagueConfig.liga);
+      resumenAuditoria.conteoIncidencias += conteoIncidencias;
+    }
+    return { aprobada: false, totalConMinutos: 0 };
+  }
+
+  private registrarRechazoPorAsociacion(params: {
+    leagueConfig: LigaScrapingConfig;
+    ejecucion: EjecucionScraping;
+    durationSeconds: number;
+    descubiertos: number;
+    deduplicados: number;
+    asociados: number;
+    tasaFinal: number;
+    minTasaAsociacion: number;
+    conteoIncidencias: number;
+    resumenAuditoria?: ResumenAuditoriaScraping;
+  }): { aprobada: boolean; totalConMinutos: number } {
+    const {
+      leagueConfig,
+      ejecucion,
+      durationSeconds,
+      descubiertos,
+      deduplicados,
+      asociados,
+      tasaFinal,
+      minTasaAsociacion,
+      conteoIncidencias,
+      resumenAuditoria,
+    } = params;
+    const motivoAsociacion = `Liga rechazada por tasa de asociación insuficiente (${tasaFinal.toFixed(2)}% < ${minTasaAsociacion}%)`;
+
+    this.logger.warn(`Liga ${leagueConfig.liga}: ${motivoAsociacion}`);
+    ejecucion.registrarError({
+      liga: leagueConfig.liga,
+      mensaje: motivoAsociacion,
+      timestamp: new Date(),
+    });
+
+    this.metricsService?.recordScrapingIncident(leagueConfig.liga);
+    this.metricsService?.setPlayerMatchRate(leagueConfig.liga, tasaFinal);
+    this.metricsService?.recordScrapingDuration(
+      leagueConfig.liga,
+      durationSeconds,
+    );
+
+    const descartadosRechazo = Math.max(0, deduplicados - asociados);
+    ejecucion.registrarResumenLiga({
+      liga: leagueConfig.liga,
+      estado: 'rechazada',
+      duracionSegundos: durationSeconds,
+      descubiertos,
+      deduplicados,
+      asociados,
+      descartados: descartadosRechazo,
+      tasaAsociacion: tasaFinal,
+      incidentes: conteoIncidencias,
+      motivo: motivoAsociacion,
+    });
+
+    AuditAspectRegistry.getContext()?.registrarMetadatos({
+      descubiertos,
+      deduplicados,
+      asociados,
+      descartados: descartadosRechazo,
+      tasaAsociacion: Number(tasaFinal.toFixed(2)),
+      conteoIncidencias,
+      rechazadaPorCobertura: false,
+      rechazadaPorAsociacion: true,
+      motivoRechazo: motivoAsociacion,
+    });
+    if (resumenAuditoria) {
+      resumenAuditoria.ligasProcesadas.push(leagueConfig.liga);
+      resumenAuditoria.tasasAsociacion.push(Number(tasaFinal.toFixed(2)));
+      resumenAuditoria.conteoIncidencias += conteoIncidencias;
+    }
+    return { aprobada: false, totalConMinutos: 0 };
+  }
+
+  private async publicarYRegistrarLigaAprobada(params: {
+    leagueConfig: LigaScrapingConfig;
+    ejecucion: EjecucionScraping;
+    durationSeconds: number;
+    descubiertos: number;
+    deduplicados: number;
+    asociados: ResultadoAsociacionLocal['asociados'];
+    jugadoresEnriquecidos: Jugador[];
+    asociacion: ResultadoAsociacionLocal;
+    tasaFinal: number;
+    totalConMinutos: number;
+    incidenciasBase: number;
+    resumenAuditoria?: ResumenAuditoriaScraping;
+  }): Promise<{ aprobada: boolean; totalConMinutos: number }> {
+    const {
+      leagueConfig,
+      ejecucion,
+      durationSeconds,
+      descubiertos,
+      deduplicados,
+      asociados,
+      jugadoresEnriquecidos,
+      asociacion,
+      tasaFinal,
+      totalConMinutos,
+      incidenciasBase,
+      resumenAuditoria,
+    } = params;
+    const incidenciasLiga = incidenciasBase + (asociacion.valida ? 0 : 1);
+
+    if (!asociacion.valida) {
+      this.metricsService?.recordScrapingIncident(leagueConfig.liga);
+      this.logger.warn(
+        `Liga ${leagueConfig.liga}: tasa de asociación exacta baja (${asociacion.tasaAsociacion.toFixed(1)}%)`,
+      );
+    }
+
+    this.metricsService?.setPlayerMatchRate(leagueConfig.liga, tasaFinal);
+    this.metricsService?.recordScrapingDuration(
+      leagueConfig.liga,
+      durationSeconds,
+    );
+
+    const estadisticasMap = this.construirEstadisticas(
+      asociados,
+      leagueConfig,
+      ejecucion,
+    );
+    const estadisticasAGuardar = Array.from(estadisticasMap.values());
+    const enriquecidosUnicos = Array.from(
+      new Map(jugadoresEnriquecidos.map((j) => [j.id, j])).values(),
+    );
+
+    if (estadisticasAGuardar.length > 0 || enriquecidosUnicos.length > 0) {
+      await this.publicarLigaTransaccional(
+        estadisticasAGuardar,
+        enriquecidosUnicos,
+      );
+    }
+
+    const tasaRedondeada = Number(tasaFinal.toFixed(2));
+    const descartadosFinal = Math.max(
+      0,
+      deduplicados - estadisticasAGuardar.length,
+    );
+
+    ejecucion.registrarResumenLiga({
+      liga: leagueConfig.liga,
+      estado: 'aprobada',
+      duracionSegundos: durationSeconds,
+      descubiertos,
+      deduplicados,
+      asociados: estadisticasAGuardar.length,
+      descartados: descartadosFinal,
+      tasaAsociacion: tasaRedondeada,
+      incidentes: incidenciasLiga,
+      motivo: null,
+    });
+
+    AuditAspectRegistry.getContext()?.registrarMetadatos({
+      descubiertos,
+      deduplicados,
+      asociados: estadisticasAGuardar.length,
+      descartados: descartadosFinal,
+      tasaAsociacion: tasaRedondeada,
+      conteoIncidencias: incidenciasLiga,
+      rechazadaPorCobertura: false,
+    });
+
+    if (resumenAuditoria) {
+      resumenAuditoria.ligasProcesadas.push(leagueConfig.liga);
+      resumenAuditoria.tasasAsociacion.push(tasaRedondeada);
+      resumenAuditoria.conteoIncidencias += incidenciasLiga;
+    }
+
+    if (this.config.minJugadoresPorLiga && this.config.minJugadoresPorLiga > 10) {
+      ejecucion.registrarDetalle({
+        liga: leagueConfig.liga,
+        descubiertos,
+        deduplicados,
+        asociados: estadisticasAGuardar.length,
+        descartados: deduplicados - estadisticasAGuardar.length,
+        timestamp: new Date(),
+      });
+    }
+
+    return { aprobada: true, totalConMinutos };
+  }
+
   @AuditarOperacion({
     evento: 'SCRAPING_LIGA',
     origen: 'SISTEMA',
@@ -810,11 +1110,7 @@ export class ScrapingService implements OnModuleInit {
       resultado: meta.rechazadaPorCobertura || meta.rechazadaPorAsociacion
         ? 'RECHAZADO'
         : 'EXITO',
-      motivo: meta.rechazadaPorCobertura
-        ? (meta.motivoRechazo as string) || 'Liga rechazada por cobertura insuficiente'
-        : meta.rechazadaPorAsociacion
-          ? (meta.motivoRechazo as string) || 'Liga rechazada por baja tasa de asociación'
-          : null,
+      motivo: resolverMotivoRechazoAuditoriaLiga(meta),
       datos: {
         ejecucionId: ejecucion?.id ?? '',
         liga: leagueConfig?.liga ?? '',
@@ -865,49 +1161,19 @@ export class ScrapingService implements OnModuleInit {
       incidenciasExtraccion,
       ejecucion,
     );
+    const incidenciasBase = incidenciasExtraccion.length + incidenciasDedup.length;
 
     if (cobertura.rechazada) {
-      const durationSeconds = (Date.now() - startLiga) / 1000;
-      const conteoIncidencias =
-        incidenciasExtraccion.length + incidenciasDedup.length + 1;
-
-      this.metricsService?.recordScrapingDuration(
-        leagueConfig.liga,
-        durationSeconds,
-      );
-      this.metricsService?.setPlayerMatchRate(leagueConfig.liga, 0);
-      this.metricsService?.recordScrapingIncident(leagueConfig.liga);
-
-      const resumenRechazada: ResumenLigaEjecucion = {
-        liga: leagueConfig.liga,
-        estado: 'rechazada',
-        duracionSegundos: durationSeconds,
+      return this.registrarRechazoPorCobertura({
+        leagueConfig,
+        ejecucion,
+        startLiga,
         descubiertos: rawStatsMap.size,
         deduplicados: deduplicados.length,
-        asociados: 0,
-        descartados: deduplicados.length,
-        tasaAsociacion: 0,
-        incidentes: conteoIncidencias,
-        motivo:
-          cobertura.motivo ?? 'Liga rechazada por cobertura insuficiente',
-      };
-      ejecucion.registrarResumenLiga(resumenRechazada);
-
-      AuditAspectRegistry.getContext()?.registrarMetadatos({
-        descubiertos: rawStatsMap.size,
-        deduplicados: deduplicados.length,
-        asociados: 0,
-        descartados: deduplicados.length,
-        tasaAsociacion: 0,
-        conteoIncidencias,
-        rechazadaPorCobertura: true,
-        motivoRechazo: resumenRechazada.motivo,
+        conteoIncidencias: incidenciasBase + 1,
+        motivo: cobertura.motivo,
+        resumenAuditoria,
       });
-      if (resumenAuditoria) {
-        resumenAuditoria.ligasProcesadas.push(leagueConfig.liga);
-        resumenAuditoria.conteoIncidencias += conteoIncidencias;
-      }
-      return { aprobada: false, totalConMinutos: 0 };
     }
 
     const asociacion = this.asociarJugadoresLocales(
@@ -933,146 +1199,198 @@ export class ScrapingService implements OnModuleInit {
         : (asociados.length / deduplicados.length) * 100;
     const asociacionFinalValida =
       deduplicados.length === 0 ? true : tasaFinal >= minTasaAsociacion;
-
     const durationSeconds = (Date.now() - startLiga) / 1000;
 
     if (puertasCalidadActivas && !asociacionFinalValida) {
-      const conteoIncidencias =
-        incidenciasExtraccion.length + incidenciasDedup.length + 1;
-      const motivoAsociacion = `Liga rechazada por tasa de asociación insuficiente (${tasaFinal.toFixed(2)}% < ${minTasaAsociacion}%)`;
-
-      this.logger.warn(`Liga ${leagueConfig.liga}: ${motivoAsociacion}`);
-      ejecucion.registrarError({
-        liga: leagueConfig.liga,
-        mensaje: motivoAsociacion,
-        timestamp: new Date(),
-      });
-
-      this.metricsService?.recordScrapingIncident(leagueConfig.liga);
-      this.metricsService?.setPlayerMatchRate(leagueConfig.liga, tasaFinal);
-      this.metricsService?.recordScrapingDuration(
-        leagueConfig.liga,
+      return this.registrarRechazoPorAsociacion({
+        leagueConfig,
+        ejecucion,
         durationSeconds,
-      );
-
-      const descartadosRechazo = Math.max(
-        0,
-        deduplicados.length - asociados.length,
-      );
-      ejecucion.registrarResumenLiga({
-        liga: leagueConfig.liga,
-        estado: 'rechazada',
-        duracionSegundos: durationSeconds,
         descubiertos: rawStatsMap.size,
         deduplicados: deduplicados.length,
         asociados: asociados.length,
-        descartados: descartadosRechazo,
-        tasaAsociacion: tasaFinal,
-        incidentes: conteoIncidencias,
-        motivo: motivoAsociacion,
+        tasaFinal,
+        minTasaAsociacion,
+        conteoIncidencias: incidenciasBase + 1,
+        resumenAuditoria,
       });
+    }
 
-      AuditAspectRegistry.getContext()?.registrarMetadatos({
-        descubiertos: rawStatsMap.size,
-        deduplicados: deduplicados.length,
-        asociados: asociados.length,
-        descartados: descartadosRechazo,
-        tasaAsociacion: Number(tasaFinal.toFixed(2)),
-        conteoIncidencias,
-        rechazadaPorCobertura: false,
-        rechazadaPorAsociacion: true,
-        motivoRechazo: motivoAsociacion,
-      });
-      if (resumenAuditoria) {
-        resumenAuditoria.ligasProcesadas.push(leagueConfig.liga);
-        resumenAuditoria.tasasAsociacion.push(Number(tasaFinal.toFixed(2)));
-        resumenAuditoria.conteoIncidencias += conteoIncidencias;
+    return this.publicarYRegistrarLigaAprobada({
+      leagueConfig,
+      ejecucion,
+      durationSeconds,
+      descubiertos: rawStatsMap.size,
+      deduplicados: deduplicados.length,
+      asociados,
+      jugadoresEnriquecidos,
+      asociacion,
+      tasaFinal,
+      totalConMinutos: cobertura.totalConMinutos,
+      incidenciasBase,
+      resumenAuditoria,
+    });
+  }
+
+  private async iniciarYPersistirEjecucion(
+    trigger: string,
+    resumenAuditoria: ResumenAuditoriaScraping,
+  ): Promise<EjecucionScraping> {
+    const disparador = normalizarDisparadorEjecucion(trigger);
+    const ejecucion = EjecucionScraping.iniciar(disparador);
+    resumenAuditoria.ejecucionId = ejecucion.id;
+    try {
+      await this.ejecucionRepo.guardar(ejecucion);
+    } catch (persistErr: any) {
+      if (
+        persistErr?.code === '23505' ||
+        persistErr?.driverError?.code === '23505'
+      ) {
+        throw new ConflictException(
+          'Ya existe una ejecución de scraping en progreso.',
+        );
       }
-      return { aprobada: false, totalConMinutos: 0 };
+      throw persistErr;
     }
+    this.logger.log(`Iniciando corrida de scraping (${trigger}): ${ejecucion.id}`);
+    return ejecucion;
+  }
 
-    const incidenciasLiga =
-      incidenciasExtraccion.length +
-      incidenciasDedup.length +
-      (asociacion.valida ? 0 : 1);
-
-    if (!asociacion.valida) {
-      this.metricsService?.recordScrapingIncident(leagueConfig.liga);
-      this.logger.warn(
-        `Liga ${leagueConfig.liga}: tasa de asociación exacta baja (${asociacion.tasaAsociacion.toFixed(1)}%)`,
-      );
+  private registrarFalloAisladoLiga(
+    leagueConfig: LigaScrapingConfig,
+    ligaError: unknown,
+    inicioLiga: number,
+    contexto: ContextoPipelineScraping,
+  ): void {
+    const durationSeconds = (Date.now() - inicioLiga) / 1000;
+    const mensajeLiga = sanitizarTexto(formatearValorError(ligaError));
+    if (!contexto.primerErrorCritico) {
+      contexto.primerErrorCritico = ligaError;
     }
-
-    this.metricsService?.setPlayerMatchRate(leagueConfig.liga, tasaFinal);
+    this.logger.error(
+      `Error aislado al procesar liga ${leagueConfig.liga}: ${mensajeLiga}`,
+    );
+    contexto.ejecucion.registrarError({
+      liga: leagueConfig.liga,
+      mensaje: `Error inesperado en liga ${leagueConfig.liga}: ${mensajeLiga}`,
+      timestamp: new Date(),
+    });
+    contexto.ejecucion.registrarResumenLiga({
+      liga: leagueConfig.liga,
+      estado: 'fallida',
+      duracionSegundos: durationSeconds,
+      descubiertos: 0,
+      deduplicados: 0,
+      asociados: 0,
+      descartados: 0,
+      tasaAsociacion: 0,
+      incidentes: 1,
+      motivo: mensajeLiga,
+    });
     this.metricsService?.recordScrapingDuration(
       leagueConfig.liga,
       durationSeconds,
     );
+    this.metricsService?.setPlayerMatchRate(leagueConfig.liga, 0);
+    this.metricsService?.recordScrapingIncident(leagueConfig.liga);
+    contexto.resumenAuditoria.ligasProcesadas.push(leagueConfig.liga);
+    contexto.resumenAuditoria.conteoIncidencias += 1;
+  }
 
-    const estadisticasMap = this.construirEstadisticas(
-      asociados,
-      leagueConfig,
-      ejecucion,
-    );
-    const estadisticasAGuardar = Array.from(estadisticasMap.values());
-    const enriquecidosUnicos = Array.from(
-      new Map(jugadoresEnriquecidos.map((j) => [j.id, j])).values(),
-    );
-
-    if (estadisticasAGuardar.length > 0 || enriquecidosUnicos.length > 0) {
-      await this.publicarLigaTransaccional(
-        estadisticasAGuardar,
-        enriquecidosUnicos,
+  private async procesarLigaConAislamientoYLatido(
+    leagueConfig: LigaScrapingConfig,
+    contexto: ContextoPipelineScraping,
+  ): Promise<void> {
+    const inicioLiga = Date.now();
+    try {
+      const resultadoLiga = await this.procesarLiga(
+        leagueConfig,
+        contexto.ejecucion,
+        contexto.resumenAuditoria,
+      );
+      if (resultadoLiga.aprobada) {
+        contexto.ligasAprobadas += 1;
+        contexto.totalConMinutosGlobal += resultadoLiga.totalConMinutos;
+      }
+    } catch (ligaError) {
+      this.registrarFalloAisladoLiga(
+        leagueConfig,
+        ligaError,
+        inicioLiga,
+        contexto,
       );
     }
+    contexto.ejecucion.registrarLatido();
+    await this.ejecucionRepo.guardar(contexto.ejecucion);
+  }
 
-    const tasaRedondeada = Number(tasaFinal.toFixed(2));
-    const descartadosFinal = Math.max(
-      0,
-      deduplicados.length - estadisticasAGuardar.length,
+  private async evaluarYCerrarEjecucion(
+    puertasCalidadActivas: boolean,
+    contexto: ContextoPipelineScraping,
+  ): Promise<EjecucionScraping> {
+    const { ejecucion, resumenAuditoria } = contexto;
+    const validarGlobal =
+      puertasCalidadActivas &&
+      Boolean(this.config.minJugadoresGlobal && this.config.minJugadoresGlobal > 0);
+    const valGlobal = validarGlobal
+      ? this.validarCoberturaGlobal(
+          contexto.totalConMinutosGlobal,
+          this.config.minJugadoresGlobal,
+        )
+      : { valida: true, totalConMinutos: contexto.totalConMinutosGlobal };
+
+    const estadoFinal = ejecucion.clasificarYCerrar({
+      coberturaGlobalValida: valGlobal.valida,
+      minJugadoresGlobal: this.config.minJugadoresGlobal,
+      totalConMinutosGlobal: contexto.totalConMinutosGlobal,
+    });
+
+    if (!valGlobal.valida && estadoFinal === 'parcial') {
+      this.metricsService?.recordScrapingIncident('GLOBAL');
+    }
+
+    resumenAuditoria.jugadoresProcesados = ejecucion.jugadoresProcesados;
+    resumenAuditoria.errores = ejecucion.errores;
+    await this.ejecucionRepo.guardar(ejecucion);
+    this.metricsService?.markScrapingExecutionObserved?.(ejecucion.id);
+    this.metricsService?.recordScrapingExecution(estadoFinal);
+
+    if (
+      estadoFinal === 'fallido' &&
+      contexto.ligasAprobadas === 0 &&
+      contexto.primerErrorCritico
+    ) {
+      this.metricsService?.recordScrapingIncident('GLOBAL');
+      throw contexto.primerErrorCritico;
+    }
+
+    this.logger.log(
+      `Scraping finalizado en estado '${estadoFinal}'. Procesados: ${ejecucion.jugadoresProcesados}, Errores: ${ejecucion.errores}`,
     );
+    return ejecucion;
+  }
 
-    ejecucion.registrarResumenLiga({
-      liga: leagueConfig.liga,
-      estado: 'aprobada',
-      duracionSegundos: durationSeconds,
-      descubiertos: rawStatsMap.size,
-      deduplicados: deduplicados.length,
-      asociados: estadisticasAGuardar.length,
-      descartados: descartadosFinal,
-      tasaAsociacion: tasaRedondeada,
-      incidentes: incidenciasLiga,
-      motivo: null,
-    });
-
-    AuditAspectRegistry.getContext()?.registrarMetadatos({
-      descubiertos: rawStatsMap.size,
-      deduplicados: deduplicados.length,
-      asociados: estadisticasAGuardar.length,
-      descartados: descartadosFinal,
-      tasaAsociacion: tasaRedondeada,
-      conteoIncidencias: incidenciasLiga,
-      rechazadaPorCobertura: false,
-    });
-
-    if (resumenAuditoria) {
-      resumenAuditoria.ligasProcesadas.push(leagueConfig.liga);
-      resumenAuditoria.tasasAsociacion.push(tasaRedondeada);
-      resumenAuditoria.conteoIncidencias += incidenciasLiga;
+  private async registrarFalloCriticoPipeline(
+    ejecucion: EjecucionScraping,
+    error: unknown,
+    resumenAuditoria: ResumenAuditoriaScraping,
+  ): Promise<void> {
+    if (ejecucion.estado !== 'en_progreso') {
+      return;
     }
-
-    if (this.config.minJugadoresPorLiga && this.config.minJugadoresPorLiga > 10) {
-      ejecucion.registrarDetalle({
-        liga: leagueConfig.liga,
-        descubiertos: rawStatsMap.size,
-        deduplicados: deduplicados.length,
-        asociados: estadisticasAGuardar.length,
-        descartados: deduplicados.length - estadisticasAGuardar.length,
-        timestamp: new Date(),
-      });
-    }
-
-    return { aprobada: true, totalConMinutos: cobertura.totalConMinutos };
+    const mensajeSanitizado = sanitizarTexto((error as Error).message);
+    this.metricsService?.recordScrapingExecution('fallido');
+    this.metricsService?.recordScrapingIncident('GLOBAL');
+    this.logger.error(`Fallo crítico en pipeline de scraping: ${mensajeSanitizado}`);
+    ejecucion.finalizarFallido({
+      liga: 'GLOBAL',
+      mensaje: mensajeSanitizado,
+      timestamp: new Date(),
+    });
+    resumenAuditoria.jugadoresProcesados = ejecucion.jugadoresProcesados;
+    resumenAuditoria.errores = ejecucion.errores;
+    await this.ejecucionRepo.guardar(ejecucion);
+    this.metricsService?.markScrapingExecutionObserved?.(ejecucion.id);
   }
 
   @AuditarOperacion({
@@ -1135,136 +1453,40 @@ export class ScrapingService implements OnModuleInit {
     try {
       await this.resolverEjecucionEnProgreso();
 
-      const disparador = normalizarDisparadorEjecucion(trigger);
-      const ejecucion = EjecucionScraping.iniciar(disparador);
-      resumenAuditoria.ejecucionId = ejecucion.id;
-      try {
-        await this.ejecucionRepo.guardar(ejecucion);
-      } catch (persistErr: any) {
-        if (
-          persistErr?.code === '23505' ||
-          persistErr?.driverError?.code === '23505'
-        ) {
-          throw new ConflictException(
-            'Ya existe una ejecución de scraping en progreso.',
-          );
-        }
-        throw persistErr;
-      }
-      this.logger.log(`Iniciando corrida de scraping (${trigger}): ${ejecucion.id}`);
-
+      const ejecucion = await this.iniciarYPersistirEjecucion(
+        trigger,
+        resumenAuditoria,
+      );
       const puertasCalidadActivas = Boolean(
         this.config.minJugadoresPorLiga && this.config.minJugadoresPorLiga > 0,
       );
-      let totalConMinutosGlobal = 0;
-      let ligasAprobadas = 0;
-      let primerErrorCritico: unknown = null;
+      const contexto: ContextoPipelineScraping = {
+        ejecucion,
+        resumenAuditoria,
+        totalConMinutosGlobal: 0,
+        ligasAprobadas: 0,
+        primerErrorCritico: null,
+      };
 
       try {
-        for (const leagueConfig of this.config.leagueConfigs) {
-          const inicioLiga = Date.now();
-          try {
-            const resultadoLiga = await this.procesarLiga(
-              leagueConfig,
-              ejecucion,
-              resumenAuditoria,
-            );
-            if (resultadoLiga.aprobada) {
-              ligasAprobadas += 1;
-              totalConMinutosGlobal += resultadoLiga.totalConMinutos;
-            }
-          } catch (ligaError) {
-            const durationSeconds = (Date.now() - inicioLiga) / 1000;
-            const mensajeLiga = sanitizarTexto(
-              ligaError instanceof Error ? ligaError.message : String(ligaError),
-            );
-            if (!primerErrorCritico) {
-              primerErrorCritico = ligaError;
-            }
-            this.logger.error(
-              `Error aislado al procesar liga ${leagueConfig.liga}: ${mensajeLiga}`,
-            );
-            ejecucion.registrarError({
-              liga: leagueConfig.liga,
-              mensaje: `Error inesperado en liga ${leagueConfig.liga}: ${mensajeLiga}`,
-              timestamp: new Date(),
-            });
-            ejecucion.registrarResumenLiga({
-              liga: leagueConfig.liga,
-              estado: 'fallida',
-              duracionSegundos: durationSeconds,
-              descubiertos: 0,
-              deduplicados: 0,
-              asociados: 0,
-              descartados: 0,
-              tasaAsociacion: 0,
-              incidentes: 1,
-              motivo: mensajeLiga,
-            });
-            this.metricsService?.recordScrapingDuration(
-              leagueConfig.liga,
-              durationSeconds,
-            );
-            this.metricsService?.setPlayerMatchRate(leagueConfig.liga, 0);
-            this.metricsService?.recordScrapingIncident(leagueConfig.liga);
-            resumenAuditoria.ligasProcesadas.push(leagueConfig.liga);
-            resumenAuditoria.conteoIncidencias += 1;
-          }
-          ejecucion.registrarLatido();
-          await this.ejecucionRepo.guardar(ejecucion);
-        }
-
-        const validarGlobal =
-          puertasCalidadActivas &&
-          Boolean(this.config.minJugadoresGlobal && this.config.minJugadoresGlobal > 0);
-        const valGlobal = validarGlobal
-          ? this.validarCoberturaGlobal(
-              totalConMinutosGlobal,
-              this.config.minJugadoresGlobal,
-            )
-          : { valida: true, totalConMinutos: totalConMinutosGlobal };
-
-        const estadoFinal = ejecucion.clasificarYCerrar({
-          coberturaGlobalValida: valGlobal.valida,
-          minJugadoresGlobal: this.config.minJugadoresGlobal,
-          totalConMinutosGlobal,
-        });
-
-        if (!valGlobal.valida && estadoFinal === 'parcial') {
-          this.metricsService?.recordScrapingIncident('GLOBAL');
-        }
-
-        resumenAuditoria.jugadoresProcesados = ejecucion.jugadoresProcesados;
-        resumenAuditoria.errores = ejecucion.errores;
-        await this.ejecucionRepo.guardar(ejecucion);
-        this.metricsService?.markScrapingExecutionObserved?.(ejecucion.id);
-        this.metricsService?.recordScrapingExecution(estadoFinal);
-
-        if (estadoFinal === 'fallido' && ligasAprobadas === 0 && primerErrorCritico) {
-          this.metricsService?.recordScrapingIncident('GLOBAL');
-          throw primerErrorCritico;
-        }
-
-        this.logger.log(
-          `Scraping finalizado en estado '${estadoFinal}'. Procesados: ${ejecucion.jugadoresProcesados}, Errores: ${ejecucion.errores}`,
+        await this.config.leagueConfigs.reduce<Promise<void>>(
+          (cadena, leagueConfig) =>
+            cadena.then(() =>
+              this.procesarLigaConAislamientoYLatido(leagueConfig, contexto),
+            ),
+          Promise.resolve(),
         );
-        return ejecucion;
+
+        return await this.evaluarYCerrarEjecucion(
+          puertasCalidadActivas,
+          contexto,
+        );
       } catch (error) {
-        if (ejecucion.estado === 'en_progreso') {
-          const mensajeSanitizado = sanitizarTexto((error as Error).message);
-          this.metricsService?.recordScrapingExecution('fallido');
-          this.metricsService?.recordScrapingIncident('GLOBAL');
-          this.logger.error(`Fallo crítico en pipeline de scraping: ${mensajeSanitizado}`);
-          ejecucion.finalizarFallido({
-            liga: 'GLOBAL',
-            mensaje: mensajeSanitizado,
-            timestamp: new Date(),
-          });
-          resumenAuditoria.jugadoresProcesados = ejecucion.jugadoresProcesados;
-          resumenAuditoria.errores = ejecucion.errores;
-          await this.ejecucionRepo.guardar(ejecucion);
-          this.metricsService?.markScrapingExecutionObserved?.(ejecucion.id);
-        }
+        await this.registrarFalloCriticoPipeline(
+          ejecucion,
+          error,
+          resumenAuditoria,
+        );
         throw error;
       }
     } finally {

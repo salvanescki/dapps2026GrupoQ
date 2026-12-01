@@ -67,7 +67,7 @@ export class IngestionObservabilityService implements OnModuleInit {
       return;
     }
 
-    if (this.sincronizacionEnVuelo) {
+    if (this.sincronizacionEnVuelo !== null) {
       return this.sincronizacionEnVuelo;
     }
 

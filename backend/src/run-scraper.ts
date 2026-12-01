@@ -54,6 +54,77 @@ function escribirResumenPasoGithub(ejecucion: EjecucionScraping | undefined): vo
   }
 }
 
+function configurarLoggerStandalone(app: INestApplicationContext): void {
+  if (typeof app.useLogger !== 'function') {
+    return;
+  }
+  try {
+    const pinoLogger = app.get(PinoNestLogger, { strict: false });
+    if (pinoLogger) {
+      app.useLogger(pinoLogger);
+    }
+  } catch {
+    // Fallback silencioso si LoggerModule no está registrado
+  }
+}
+
+function formatearLigasNoAprobadas(
+  ejecucion: EjecucionScraping,
+  formato: 'fallido' | 'parcial',
+): string {
+  const noAprobadas = (ejecucion.resumenLigas ?? []).filter(
+    (l) => l.estado !== 'aprobada',
+  );
+  if (formato === 'fallido') {
+    return noAprobadas
+      .map((l) => `${l.liga}: ${l.motivo ?? l.estado}`)
+      .join(' | ');
+  }
+  return noAprobadas
+    .map((l) => `${l.liga} (${l.motivo ?? l.estado})`)
+    .join('; ');
+}
+
+function emitirAnotacionGithub(
+  nivel: 'error' | 'warning',
+  mensaje: string,
+): void {
+  if (process.env.GITHUB_ACTIONS !== 'true') {
+    return;
+  }
+  if (nivel === 'error') {
+    console.error(`::error::${mensaje}`);
+  } else {
+    console.warn(`::warning::${mensaje}`);
+  }
+}
+
+function reportarResultadoEjecucionScraper(
+  ejecucion: EjecucionScraping | undefined,
+  logger: Logger,
+): number {
+  if (ejecucion?.estado === 'fallido') {
+    const ligasFallidas = formatearLigasNoAprobadas(ejecucion, 'fallido');
+    const sufijoDetalle = ligasFallidas ? `, detalle=${ligasFallidas}` : '';
+    const msg = `Pipeline de scraping finalizado en estado FALLIDO (id=${ejecucion.id}, jugadores=${ejecucion.jugadoresProcesados}, errores=${ejecucion.errores}${sufijoDetalle}).`;
+    logger.error(msg);
+    emitirAnotacionGithub('error', msg);
+    return 1;
+  }
+
+  if (ejecucion?.estado === 'parcial') {
+    const ligasAfectadas = formatearLigasNoAprobadas(ejecucion, 'parcial');
+    const sufijoAfectadas = ligasAfectadas ? `, afectadas=${ligasAfectadas}` : '';
+    const msg = `Pipeline de scraping finalizado en estado PARCIAL/DEGRADADO (id=${ejecucion.id}, jugadores=${ejecucion.jugadoresProcesados}, errores=${ejecucion.errores}${sufijoAfectadas}).`;
+    logger.warn(msg);
+    emitirAnotacionGithub('warning', msg);
+    return process.env.SCRAPING_FAIL_ON_PARTIAL === 'true' ? 1 : 0;
+  }
+
+  logger.log('Scraper standalone finalizado exitosamente.');
+  return 0;
+}
+
 export async function bootstrapScraper(exitProcess = true): Promise<number> {
   const logger = new Logger('RunScraper');
   const trigger = resolverDisparadorScraper();
@@ -70,54 +141,17 @@ export async function bootstrapScraper(exitProcess = true): Promise<number> {
       logger: ['log', 'error', 'warn'],
     });
 
-    if (typeof app.useLogger === 'function') {
-      try {
-        const pinoLogger = app.get(PinoNestLogger, { strict: false });
-        if (pinoLogger) {
-          app.useLogger(pinoLogger);
-        }
-      } catch {
-        // Fallback silencioso si LoggerModule no está registrado
-      }
-    }
+    configurarLoggerStandalone(app);
 
     const scrapingService = app.get(ScrapingService);
     const ejecucion = await scrapingService.ejecutarPipeline(trigger);
 
     escribirResumenPasoGithub(ejecucion);
-
-    if (ejecucion?.estado === 'fallido') {
-      const ligasFallidas = (ejecucion.resumenLigas ?? [])
-        .filter((l) => l.estado !== 'aprobada')
-        .map((l) => `${l.liga}: ${l.motivo ?? l.estado}`)
-        .join(' | ');
-      const msg = `Pipeline de scraping finalizado en estado FALLIDO (id=${ejecucion.id}, jugadores=${ejecucion.jugadoresProcesados}, errores=${ejecucion.errores}${ligasFallidas ? `, detalle=${ligasFallidas}` : ''}).`;
-      logger.error(msg);
-      if (process.env.GITHUB_ACTIONS === 'true') {
-        console.error(`::error::${msg}`);
-      }
-      exitCode = 1;
-    } else if (ejecucion?.estado === 'parcial') {
-      const ligasAfectadas = (ejecucion.resumenLigas ?? [])
-        .filter((l) => l.estado !== 'aprobada')
-        .map((l) => `${l.liga} (${l.motivo ?? l.estado})`)
-        .join('; ');
-      const msg = `Pipeline de scraping finalizado en estado PARCIAL/DEGRADADO (id=${ejecucion.id}, jugadores=${ejecucion.jugadoresProcesados}, errores=${ejecucion.errores}${ligasAfectadas ? `, afectadas=${ligasAfectadas}` : ''}).`;
-      logger.warn(msg);
-      if (process.env.GITHUB_ACTIONS === 'true') {
-        console.warn(`::warning::${msg}`);
-      }
-      exitCode = process.env.SCRAPING_FAIL_ON_PARTIAL === 'true' ? 1 : 0;
-    } else {
-      logger.log('Scraper standalone finalizado exitosamente.');
-      exitCode = 0;
-    }
+    exitCode = reportarResultadoEjecucionScraper(ejecucion, logger);
   } catch (error) {
     const msg = `Error durante ejecución standalone: ${(error as Error).message}`;
     logger.error(msg, (error as Error).stack);
-    if (process.env.GITHUB_ACTIONS === 'true') {
-      console.error(`::error::${msg}`);
-    }
+    emitirAnotacionGithub('error', msg);
     exitCode = 1;
   } finally {
     if (app) {

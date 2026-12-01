@@ -2,7 +2,71 @@ import { NestFactory } from '@nestjs/core';
 import { INestApplicationContext, Logger } from '@nestjs/common';
 import { Logger as PinoNestLogger } from 'nestjs-pino';
 import { AppModule } from './app.module';
-import { SincronizacionJugadoresService } from './services/sincronizacion-jugadores.service';
+import {
+  SincronizacionJugadoresService,
+  SincronizacionResultado,
+} from './services/sincronizacion-jugadores.service';
+
+function configurarLoggerStandalone(app: INestApplicationContext): void {
+  if (typeof app.useLogger !== 'function') {
+    return;
+  }
+  try {
+    const pinoLogger = app.get(PinoNestLogger, { strict: false });
+    if (pinoLogger) {
+      app.useLogger(pinoLogger);
+    }
+  } catch {
+    // Fallback silencioso si LoggerModule no está registrado
+  }
+}
+
+function emitirAnotacionGithub(
+  nivel: 'error' | 'warning',
+  mensaje: string,
+): void {
+  if (process.env.GITHUB_ACTIONS !== 'true') {
+    return;
+  }
+  if (nivel === 'error') {
+    console.error(`::error::${mensaje}`);
+  } else {
+    console.warn(`::warning::${mensaje}`);
+  }
+}
+
+function reportarResultadoSincronizacion(
+  resultado: SincronizacionResultado,
+  logger: Logger,
+): number {
+  if (resultado.estado === 'fallido') {
+    const msg = 'Sincronización de catálogo finalizada en estado FALLIDO.';
+    logger.error(msg);
+    emitirAnotacionGithub('error', msg);
+    return 1;
+  }
+
+  if (
+    resultado.estado === 'parcial' &&
+    resultado.ligasFallidas &&
+    resultado.ligasFallidas.length > 0
+  ) {
+    for (const fallo of resultado.ligasFallidas) {
+      const aviso = `Sincronización parcial — fallo en liga ${fallo.codigo}: ${fallo.mensaje}`;
+      logger.warn(aviso);
+      emitirAnotacionGithub('warning', aviso);
+    }
+    logger.warn(
+      `Sincronización completada con advertencias (${resultado.ligasFallidas.length} liga(s) fallida(s)). Ligas: ${resultado.totalLigas}, Equipos: ${resultado.totalEquipos}, Jugadores procesados: ${resultado.totalJugadores}`,
+    );
+    return 0;
+  }
+
+  logger.log(
+    `Sincronización completada exitosamente. Ligas: ${resultado.totalLigas}, Equipos: ${resultado.totalEquipos}, Jugadores procesados: ${resultado.totalJugadores}`,
+  );
+  return 0;
+}
 
 export async function bootstrapSyncPlayers(exitProcess = true): Promise<number> {
   const logger = new Logger('RunSyncPlayers');
@@ -19,56 +83,16 @@ export async function bootstrapSyncPlayers(exitProcess = true): Promise<number> 
       logger: ['log', 'error', 'warn'],
     });
 
-    if (typeof app.useLogger === 'function') {
-      try {
-        const pinoLogger = app.get(PinoNestLogger, { strict: false });
-        if (pinoLogger) {
-          app.useLogger(pinoLogger);
-        }
-      } catch {
-        // Fallback silencioso si LoggerModule no está registrado
-      }
-    }
+    configurarLoggerStandalone(app);
 
     const sincronizacionService = app.get(SincronizacionJugadoresService);
     logger.log('Disparando sincronización de ligas, equipos y planteles...');
     const resultado = await sincronizacionService.sincronizarLigasYPlanteles();
-
-    if (resultado.estado === 'fallido') {
-      const msg = 'Sincronización de catálogo finalizada en estado FALLIDO.';
-      logger.error(msg);
-      if (process.env.GITHUB_ACTIONS === 'true') {
-        console.error(`::error::${msg}`);
-      }
-      exitCode = 1;
-    } else if (
-      resultado.estado === 'parcial' &&
-      resultado.ligasFallidas &&
-      resultado.ligasFallidas.length > 0
-    ) {
-      for (const fallo of resultado.ligasFallidas) {
-        const aviso = `Sincronización parcial — fallo en liga ${fallo.codigo}: ${fallo.mensaje}`;
-        logger.warn(aviso);
-        if (process.env.GITHUB_ACTIONS === 'true') {
-          console.warn(`::warning::${aviso}`);
-        }
-      }
-      logger.warn(
-        `Sincronización completada con advertencias (${resultado.ligasFallidas.length} liga(s) fallida(s)). Ligas: ${resultado.totalLigas}, Equipos: ${resultado.totalEquipos}, Jugadores procesados: ${resultado.totalJugadores}`,
-      );
-      exitCode = 0;
-    } else {
-      logger.log(
-        `Sincronización completada exitosamente. Ligas: ${resultado.totalLigas}, Equipos: ${resultado.totalEquipos}, Jugadores procesados: ${resultado.totalJugadores}`,
-      );
-      exitCode = 0;
-    }
+    exitCode = reportarResultadoSincronizacion(resultado, logger);
   } catch (error) {
     const msg = `Error durante sincronización standalone: ${(error as Error).message}`;
     logger.error(msg, (error as Error).stack);
-    if (process.env.GITHUB_ACTIONS === 'true') {
-      console.error(`::error::${msg}`);
-    }
+    emitirAnotacionGithub('error', msg);
     exitCode = 1;
   } finally {
     if (app) {

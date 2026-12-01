@@ -49,7 +49,7 @@ export class RedisHealthIndicator extends HealthIndicator {
       return this.getStatus(key, true, { mode: 'disabled' });
     }
 
-    if (this.pingEnVuelo) {
+    if (this.pingEnVuelo !== null) {
       return this.pingEnVuelo;
     }
 
