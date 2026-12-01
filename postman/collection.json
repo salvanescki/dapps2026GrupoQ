@@ -1997,6 +1997,51 @@
           ],
           "request": {
             "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{admin_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/metrics",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "metrics"
+              ]
+            },
+            "description": "Obtener métricas en formato estándar de Prometheus (Solo ADMIN) incluyendo runtime Node.js y dominio de trading, cotizaciones, scraping, caché y seguridad."
+          }
+        },
+        {
+          "name": "GET Métricas Prometheus sin token (-> 401)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test(\"Status 401 Unauthorized\", () => {",
+                  "  pm.response.to.have.status(401);",
+                  "});",
+                  "pm.test(\"Devuelve contrato estándar ErrorRespuestaHttp en español sin exponer métricas\", () => {",
+                  "  const json = pm.response.json();",
+                  "  pm.expect(json.codigoEstado).to.eql(401);",
+                  "  pm.expect(json.mensaje).to.be.a(\"string\").and.not.be.empty;",
+                  "  pm.expect(json.marcaDeTiempo).to.be.a(\"string\").and.not.be.empty;",
+                  "  const body = pm.response.text();",
+                  "  pm.expect(body).to.not.include(\"process_cpu\");",
+                  "  pm.expect(body).to.not.include(\"# HELP\");",
+                  "  pm.expect(body).to.not.include(\"# TYPE\");",
+                  "  pm.expect(body).to.not.include(\"marketplace_orders_total\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
             "header": [],
             "url": {
               "raw": "{{base_url}}/metrics",
@@ -2007,7 +2052,52 @@
                 "metrics"
               ]
             },
-            "description": "Obtener métricas en formato estándar de Prometheus incluyendo runtime Node.js y dominio de trading, cotizaciones, scraping, caché y seguridad."
+            "description": "Verifica que GET /metrics sin credenciales rechaza con HTTP 401 Unauthorized en español y cero datos de métricas."
+          }
+        },
+        {
+          "name": "GET Métricas Prometheus sin rol ADMIN (-> 403)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test(\"Status 403 Forbidden\", () => {",
+                  "  pm.response.to.have.status(403);",
+                  "});",
+                  "pm.test(\"Devuelve contrato estándar ErrorRespuestaHttp en español sin exponer métricas\", () => {",
+                  "  const json = pm.response.json();",
+                  "  pm.expect(json.codigoEstado).to.eql(403);",
+                  "  pm.expect(json.mensaje).to.be.a(\"string\").and.not.be.empty;",
+                  "  pm.expect(json.marcaDeTiempo).to.be.a(\"string\").and.not.be.empty;",
+                  "  const body = pm.response.text();",
+                  "  pm.expect(body).to.not.include(\"process_cpu\");",
+                  "  pm.expect(body).to.not.include(\"# HELP\");",
+                  "  pm.expect(body).to.not.include(\"# TYPE\");",
+                  "  pm.expect(body).to.not.include(\"marketplace_orders_total\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{trader1_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/metrics",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "metrics"
+              ]
+            },
+            "description": "Verifica que GET /metrics con token Bearer válido de usuario estándar (rol USUARIO) rechaza con HTTP 403 Forbidden en español y cero datos de métricas."
           }
         },
         {
