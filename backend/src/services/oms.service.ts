@@ -296,9 +296,6 @@ export class OmsService {
       });
       await this.transaccionRepo.guardar(transaccion, manager);
 
-      // 12. Invalidar ranking en caché L1
-      await this.cacheService.invalidarRanking();
-
       const durationSeconds = (Date.now() - startTime) / 1000;
       this.metricsService?.recordOrderCreated('compra', 'primario', 'completada');
       this.metricsService?.recordTransaction('primario', transaccion.estrategiaCotizacion);
@@ -525,8 +522,6 @@ export class OmsService {
         estrategiaCotizacion,
       });
       await this.transaccionRepo.guardar(transaccion, manager);
-
-      await this.cacheService.invalidarRanking();
 
       const durationSeconds = (Date.now() - startTime) / 1000;
       this.metricsService?.recordOrderCreated('compra', 'secundario', 'completada');

@@ -1,6 +1,6 @@
 # Feature Specification: Optimización de Caché y Consulta de Ranking de Jugadores
 
-**Feature Branch**: `022-optimize-ranking-cache`
+**Feature Branch**: `026-optimize-ranking-cache`
 
 **Created**: 2026-11-29
 

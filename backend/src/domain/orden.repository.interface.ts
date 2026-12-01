@@ -13,4 +13,7 @@ export interface IOrdenRepository {
     limite?: number;
   }): Promise<Orden[]>;
   obtenerCantidadRestanteSecundarioPorJugador(jugadorId: string): Promise<number>;
+  obtenerTotalesVentaSecundariaPorJugadores(
+    jugadorIds: string[],
+  ): Promise<Map<string, number>>;
 }

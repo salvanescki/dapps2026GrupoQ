@@ -1,5 +1,6 @@
 import { EntityManager } from 'typeorm';
 import { Cotizacion } from './cotizacion.entity';
+import { EstrategiaId } from './configuracion-mercado.entity';
 
 export const COTIZACION_REPOSITORY = 'COTIZACION_REPOSITORY';
 
@@ -24,9 +25,14 @@ export interface ICotizacionRepository {
 
   obtenerUltimasPorJugadores(
     jugadorIds: string[],
+    estrategiaId?: EstrategiaId,
   ): Promise<Map<string, Cotizacion>>;
 
   obtenerHistorial(jugadorId: string, limite?: number): Promise<Cotizacion[]>;
 
   obtenerVariacion(jugadorId: string): Promise<VariacionCotizacion | null>;
+
+  obtenerVariacionesPorJugadores(
+    jugadorIds: string[],
+  ): Promise<Map<string, number>>;
 }

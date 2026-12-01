@@ -1,6 +1,6 @@
 # Quickstart & Validation Guide - Optimización de Caché y Consulta de Ranking de Jugadores
 
-**Feature Branch**: `022-optimize-ranking-cache`  
+**Feature Branch**: `026-optimize-ranking-cache`  
 **Feature Spec**: [spec.md](./spec.md)  
 **Data Model**: [data-model.md](./data-model.md)  
 **API Contract**: [ranking-api.contract.md](./contracts/ranking-api.contract.md)  
@@ -172,3 +172,23 @@ Este escenario demuestra que las transacciones comerciales continuas no invalida
 | **Consultas SQL Variación** | $N$ consultas (N+1) | 1 consulta en lote | 100% erradicación | Cumple SC-003 |
 | **Invalidaciones por Órdenes** | 1 por cada orden | 0 invalidaciones | 0% invalidación | Cumple SC-005 |
 | **Disponibilidad de Tokens** | No reactiva o con lag | En vivo en cada req | 100% exactitud | Cumple SC-005 |
+
+### 3.5 Registro Empírico Medido (Entorno Local: 2,678 jugadores / 5,356 cotizaciones)
+
+- **Línea Base ("Antes")**:
+  - **1 petición en frío (`GET /players/ranking?limite=20`, Redis vacío)**: `8,113 ms`, **`2,685` consultas SQL** (patrón N+1: 1 consulta de variación por jugador).
+  - **1 petición en caliente (`GET /players/ranking?limite=20`, Redis poblado)**: `89 ms`, `0` consultas SQL (pero con claves fragmentadas por `${limite}:${posicion}` e invalidación total en cada orden de compra).
+  - **Carga concurrente en frío (`FLUSHDB` + `npx autocannon -c 20 -d 10 -p 10 http://localhost:3000/players/ranking?limite=20`)**: `200` timeouts / `0` req/s (saturación total por Cache Stampede + N+1).
+  - **Carga concurrente en frío sin pipelining (`FLUSHDB` + `npx autocannon -c 10 -d 15 -t 30 http://localhost:3000/players/ranking?limite=20`)**: Latencia `Avg = 58.05 ms`, `p97.5 = 47 ms`, `Max = 13,677 ms`, Throughput `Avg = 68.74 req/s` (`1k` reqs en `15.17 s`).
+- **Post-Optimización ("Después")**:
+  - **1 petición en frío (`GET /players/ranking?limite=20`, Redis vacío)**: `241 ms` (**-97.0%** vs `8,113 ms`), **`9` consultas SQL** totales (**1** única consulta SQL en lote con `ROW_NUMBER()` para variaciones en lugar de `N+1`).
+  - **1 petición en caliente (`GET /players/ranking?limite=20`, Redis poblado)**: `59 ms`, **`3` consultas SQL** (0 consultas de cotizaciones o ranking; únicamente hidratación filtrada en vivo de `tokensDisponibles` con `ANY($...)`).
+  - **Carga concurrente en frío (`FLUSHDB` + `npx autocannon -c 20 -d 10 -p 10 http://localhost:3000/players/ranking?limite=20`)**: `0` errores/timeouts (`4k` requests en `10.05 s`), Throughput `Avg = 423.6 req/s` (`p50 = 430 ms`, `p97.5 = 758 ms`, `Max = 930 ms`), frente a `200` timeouts / `0 req/s` en línea base.
+  - **Carga concurrente en frío sin pipelining (`FLUSHDB` + `npx autocannon -c 10 -d 15 -t 30 http://localhost:3000/players/ranking?limite=20`)**: Latencia `Avg = 25.47 ms`, `p50 = 24 ms`, `p97.5 = 39 ms`, `Max = 234 ms` (**-98.3%** vs `13,677 ms`), Throughput `Avg = 385.34 req/s` (**+460.6% / 5.6x** vs `68.74 req/s`, `6k` requests en `15.07 s`).
+  - **Carga concurrente en caché caliente (`npx autocannon -c 50 -d 15 -p 10 http://localhost:3000/players/ranking?limite=20`)**: `4k` requests en `15.07 s`, Throughput `Avg = 262.27 req/s`, `0` errores HTTP 5xx (con hidratación de liquidez en vivo por petición sobre pool PostgreSQL local).
+  - **Invalidaciones por órdenes y liquidez en vivo (verificado en `quotes-ranking-cache.spec.ts` Testcontainers)**: `0` invalidaciones de `marketplace:ranking:*` durante compra primaria, creación de venta secundaria, compra secundaria y cancelación, con actualización inmediata de `tokensDisponibles` (incluyendo `0` al agotar inventario).
+
+### 3.6 Registro de Paridad Postman ↔ Swagger ↔ Contratos REST (`FR-013`, DoD #3)
+
+- Se ejecutó `npm run test:integration -- test/integration/marketplace/postman-swagger-parity.spec.ts`: **24/24 tests aprobados**.
+- Se confirma que `GET /players/ranking`, `RankingQueryDto`, `JugadorRankingDto` y `postman/collection.json` mantienen **100% de paridad sin cambios de contrato REST/OpenAPI**.

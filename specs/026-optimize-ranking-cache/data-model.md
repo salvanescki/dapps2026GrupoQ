@@ -1,6 +1,6 @@
 # Phase 1: Data Model - Optimización de Caché y Consulta de Ranking de Jugadores
 
-**Feature Branch**: `022-optimize-ranking-cache`  
+**Feature Branch**: `026-optimize-ranking-cache`  
 **Feature Spec**: [spec.md](./spec.md)  
 **Date**: 2026-11-29  
 

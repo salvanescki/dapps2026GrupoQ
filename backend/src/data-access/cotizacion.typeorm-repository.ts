@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, EntityManager } from 'typeorm';
 import { Cotizacion } from '../domain/cotizacion.entity';
+import { EstrategiaId } from '../domain/configuracion-mercado.entity';
 import {
   ICotizacionRepository,
   VariacionCotizacion,
@@ -60,6 +61,7 @@ export class CotizacionTypeOrmRepository implements ICotizacionRepository {
 
   async obtenerUltimasPorJugadores(
     jugadorIds: string[],
+    estrategiaId?: EstrategiaId,
   ): Promise<Map<string, Cotizacion>> {
     const resultado = new Map<string, Cotizacion>();
     if (!jugadorIds || jugadorIds.length === 0) return resultado;
@@ -71,15 +73,21 @@ export class CotizacionTypeOrmRepository implements ICotizacionRepository {
     }
 
     const lotesOrms = await Promise.all(
-      lotes.map((slice) =>
-        this.ormRepository
+      lotes.map((slice) => {
+        const qb = this.ormRepository
           .createQueryBuilder('c')
           .distinctOn(['c.jugador_id'])
-          .where('c.jugador_id IN (:...ids)', { ids: slice })
+          .where('c.jugador_id IN (:...ids)', { ids: slice });
+
+        if (estrategiaId) {
+          qb.andWhere('c.estrategia_id = :estrategiaId', { estrategiaId });
+        }
+
+        return qb
           .orderBy('c.jugador_id')
           .addOrderBy('c.fecha_cotizacion', 'DESC')
-          .getMany(),
-      ),
+          .getMany();
+      }),
     );
 
     for (const orm of lotesOrms.flat()) {
@@ -120,16 +128,60 @@ export class CotizacionTypeOrmRepository implements ICotizacionRepository {
     }
 
     const cotizacionPrevia = CotizacionMapper.toDomain(ultimas[1]);
-    const valorActual = cotizacionActual.valor;
-    const valorPrevio = cotizacionPrevia.valor;
-    const diff = valorActual - valorPrevio;
-    const variacion = valorPrevio > 0 ? (diff / valorPrevio) * 100 : 0;
-    const variacionPorcentual = Math.round((variacion + Number.EPSILON) * 100) / 100;
+    const variacionPorcentual = Cotizacion.calcularVariacionPorcentual(
+      cotizacionActual.valor,
+      cotizacionPrevia.valor,
+    );
 
     return {
       cotizacionActual,
       cotizacionPrevia,
       variacionPorcentual,
     };
+  }
+
+  async obtenerVariacionesPorJugadores(
+    jugadorIds: string[],
+  ): Promise<Map<string, number>> {
+    const resultado = new Map<string, number>();
+    if (!jugadorIds || jugadorIds.length === 0) {
+      return resultado;
+    }
+
+    const rows = await this.ormRepository.manager.query(
+      `WITH ranked AS (
+         SELECT
+           jugador_id,
+           valor,
+           ROW_NUMBER() OVER (
+             PARTITION BY jugador_id
+             ORDER BY fecha_cotizacion DESC
+           ) AS rn
+         FROM cotizaciones
+         WHERE jugador_id = ANY($1)
+       )
+       SELECT
+         c1.jugador_id AS "jugadorId",
+         c1.valor AS "valorActual",
+         c2.valor AS "valorPrevio"
+       FROM (SELECT jugador_id, valor FROM ranked WHERE rn = 1) c1
+       LEFT JOIN (SELECT jugador_id, valor FROM ranked WHERE rn = 2) c2
+         ON c1.jugador_id = c2.jugador_id`,
+      [jugadorIds],
+    );
+
+    for (const row of rows) {
+      const valorActual = Number(row.valorActual);
+      const valorPrevio =
+        row.valorPrevio !== null && row.valorPrevio !== undefined
+          ? Number(row.valorPrevio)
+          : null;
+      resultado.set(
+        row.jugadorId,
+        Cotizacion.calcularVariacionPorcentual(valorActual, valorPrevio),
+      );
+    }
+
+    return resultado;
   }
 }

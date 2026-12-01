@@ -2,7 +2,7 @@
 
 **Purpose**: Validate specification completeness and quality before proceeding to planning
 **Created**: 2026-11-29
-**Feature**: [spec.md](file:///home/ale/Escritorio/Repositorios/dapps2026GrupoQ/specs/022-optimize-ranking-cache/spec.md)
+**Feature**: [spec.md](file:///home/ale/Escritorio/Repositorios/dapps2026GrupoQ/specs/026-optimize-ranking-cache/spec.md)
 
 ## Content Quality
 

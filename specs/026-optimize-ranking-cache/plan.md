@@ -1,8 +1,8 @@
 # Implementation Plan: Optimización de Caché y Consulta de Ranking de Jugadores
 
-**Branch**: `022-optimize-ranking-cache` | **Date**: 2026-11-29 | **Spec**: [spec.md](./spec.md)
+**Branch**: `026-optimize-ranking-cache` | **Date**: 2026-11-29 | **Spec**: [spec.md](./spec.md)
 
-**Input**: Feature specification from `specs/022-optimize-ranking-cache/spec.md`
+**Input**: Feature specification from `specs/026-optimize-ranking-cache/spec.md`
 
 ---
 
@@ -53,7 +53,7 @@ Optimización integral del endpoint `GET /players/ranking` para alta frecuencia 
 ### Documentation (this feature)
 
 ```text
-specs/022-optimize-ranking-cache/
+specs/026-optimize-ranking-cache/
 ├── spec.md              # Especificación funcional de la feature
 ├── plan.md              # Este documento (Plan de Implementación)
 ├── research.md          # Fase 0: Decisiones técnicas y de investigación
