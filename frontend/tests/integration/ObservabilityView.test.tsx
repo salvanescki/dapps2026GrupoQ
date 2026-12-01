@@ -1,8 +1,10 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
 import React from 'react';
 import { ObservabilityView } from '../../src/views/ObservabilityView';
 import { observabilityApiClient } from '../../src/api/observabilityApi';
+import * as authHook from '../../src/hooks/useAuth';
 
 class MockResizeObserver {
   private callback: ResizeObserverCallback;
@@ -40,6 +42,23 @@ describe('ObservabilityView Integration Test (US6)', () => {
   beforeEach(() => {
     globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
     vi.restoreAllMocks();
+    vi.spyOn(authHook, 'useAuth').mockReturnValue({
+      estaAutenticado: true,
+      cargando: false,
+      usuario: {
+        id: '1',
+        email: 'admin@example.com',
+        nombre: 'Admin',
+        rol: 'ADMIN',
+        activo: true,
+        creadoEn: '2026-01-01',
+      } as any,
+      tokenDeAcceso: 'jwt',
+      error: null,
+      login: vi.fn(),
+      logout: vi.fn(),
+      limpiarError: vi.fn(),
+    });
   });
 
   afterEach(() => {
@@ -77,7 +96,11 @@ cache_requests_total{result="miss"} 10
 football_data_rate_limit_remaining 9
 `);
 
-    render(<ObservabilityView />);
+    render(
+      <MemoryRouter initialEntries={['/admin/observability']}>
+        <ObservabilityView />
+      </MemoryRouter>
+    );
 
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: /Observabilidad y Métricas del Sistema/i })).toBeInTheDocument();
@@ -114,7 +137,11 @@ football_data_rate_limit_remaining 9
       porcentajeRss: 20,
     });
 
-    render(<ObservabilityView />);
+    render(
+      <MemoryRouter initialEntries={['/admin/observability']}>
+        <ObservabilityView />
+      </MemoryRouter>
+    );
 
     await waitFor(() => {
       expect(screen.getByText('Salud de Infraestructura y Servicios')).toBeInTheDocument();

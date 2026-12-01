@@ -54,3 +54,19 @@ export function esRutaActiva(pathname: string, itemTo: string): boolean {
   }
   return pathname === itemTo || pathname.startsWith(`${itemTo}/`);
 }
+
+export function obtenerRutaActivaMasEspecifica(
+  pathname: string,
+  items: NavItem[],
+): string | null {
+  let rutaMasEspecifica: string | null = null;
+  for (const item of items) {
+    if (
+      esRutaActiva(pathname, item.to) &&
+      (rutaMasEspecifica === null || item.to.length > rutaMasEspecifica.length)
+    ) {
+      rutaMasEspecifica = item.to;
+    }
+  }
+  return rutaMasEspecifica;
+}

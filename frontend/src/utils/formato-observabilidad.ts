@@ -91,14 +91,50 @@ function mapearMetricaPorLiga(
   return resultado;
 }
 
+export interface DatoGraficoOrdenes {
+  etiqueta: string;
+  cantidad: number;
+}
+
+export function esCombinacionOrdenValida(tipo: string, mercado: string): boolean {
+  return !(tipo === 'venta' && mercado === 'primario');
+}
+
+export function construirDatosGraficoOrdenes(
+  ordenesDesglose?: DesgloseOrdenes[]
+): DatoGraficoOrdenes[] {
+  if (!ordenesDesglose || ordenesDesglose.length === 0) {
+    return [];
+  }
+
+  const agrupadas = new Map<string, DatoGraficoOrdenes>();
+  for (const orden of ordenesDesglose) {
+    if (!esCombinacionOrdenValida(orden.tipo, orden.mercado)) {
+      continue;
+    }
+    const clave = `${orden.tipo}:${orden.mercado}`;
+    const etiqueta = `${orden.tipo === 'compra' ? 'Compra' : 'Venta'} (${orden.mercado})`;
+    const existente = agrupadas.get(clave);
+    if (existente) {
+      existente.cantidad += orden.cantidad;
+    } else {
+      agrupadas.set(clave, { etiqueta, cantidad: orden.cantidad });
+    }
+  }
+
+  return Array.from(agrupadas.values());
+}
+
 export function construirMetricasMarketplace(samples: PrometheusSample[]): MetricaDeMarketplace {
   const orderSamples = samples.filter((s) => s.name === 'marketplace_orders_total');
-  const ordenesDesglose: DesgloseOrdenes[] = orderSamples.map((s) => ({
-    tipo: (s.labels.tipo as any) || 'compra',
-    mercado: (s.labels.mercado as any) || 'secundario',
-    estado: (s.labels.estado as any) || 'creada',
-    cantidad: s.value,
-  }));
+  const ordenesDesglose: DesgloseOrdenes[] = orderSamples
+    .map((s) => ({
+      tipo: (s.labels.tipo as any) || 'compra',
+      mercado: (s.labels.mercado as any) || 'secundario',
+      estado: (s.labels.estado as any) || 'creada',
+      cantidad: s.value,
+    }))
+    .filter((o) => esCombinacionOrdenValida(o.tipo, o.mercado));
 
   const ordenesTotales = ordenesDesglose.reduce((acc, curr) => acc + curr.cantidad, 0);
   const transaccionesTotales = sumMetricValues(samples, 'marketplace_transactions_total');

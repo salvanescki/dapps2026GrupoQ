@@ -2125,6 +2125,13 @@
                   "    pm.expect(json.details.redis.status).to.eql(\"up\");",
                   "    pm.expect(json.details.footballData.status).to.eql(\"up\");",
                   "  });",
+                  "} else if (pm.response.code === 503) {",
+                  "  pm.test(\"HTTP 503 preserva status error y detalle individual con al menos una dependencia DOWN\", () => {",
+                  "    pm.expect(json.status).to.eql(\"error\");",
+                  "    pm.expect(json.details).to.have.all.keys(\"database\", \"redis\", \"footballData\");",
+                  "    const estados = [json.details.database.status, json.details.redis.status, json.details.footballData.status];",
+                  "    pm.expect(estados).to.include(\"down\");",
+                  "  });",
                   "}"
                 ]
               }
@@ -2168,6 +2175,13 @@
                   "    pm.expect(json.status).to.eql(\"ok\");",
                   "    pm.expect(json.details.memory_heap.status).to.eql(\"up\");",
                   "    pm.expect(json.details.memory_rss.status).to.eql(\"up\");",
+                  "  });",
+                  "} else if (pm.response.code === 503) {",
+                  "  pm.test(\"HTTP 503 preserva status error y detalle individual de memoria con al menos un indicador DOWN\", () => {",
+                  "    pm.expect(json.status).to.eql(\"error\");",
+                  "    pm.expect(json.details).to.have.all.keys(\"memory_heap\", \"memory_rss\");",
+                  "    const estados = [json.details.memory_heap.status, json.details.memory_rss.status];",
+                  "    pm.expect(estados).to.include(\"down\");",
                   "  });",
                   "}"
                 ]

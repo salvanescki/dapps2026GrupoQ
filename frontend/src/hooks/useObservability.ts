@@ -89,9 +89,11 @@ export function useObservability(options?: UseObservabilityOptions) {
   });
 
   const abortControllerRef = useRef<AbortController | null>(null);
+  const solicitudIdRef = useRef(0);
+  const enCursoRef = useRef(false);
 
   const sincronizar = useCallback(
-    async (esInicial = false) => {
+    async (esInicial = false, esManual = false) => {
       if (estaNavegadorOffline()) {
         setEstadoConexion('offline');
         setEstado((prev) => ({
@@ -103,6 +105,13 @@ export function useObservability(options?: UseObservabilityOptions) {
         return;
       }
 
+      if (!esInicial && !esManual && enCursoRef.current) {
+        return;
+      }
+
+      const solicitudId = ++solicitudIdRef.current;
+      enCursoRef.current = true;
+
       abortControllerRef.current?.abort();
       abortControllerRef.current = new AbortController();
       const signal = abortControllerRef.current.signal;
@@ -113,48 +122,56 @@ export function useObservability(options?: UseObservabilityOptions) {
         actualizando: !esInicial,
       }));
 
-      const [readyResult, liveResult, metricsResult] = await Promise.allSettled([
-        api.obtenerHealthReady(signal),
-        api.obtenerHealthLive(signal),
-        api.obtenerMetrics(signal),
-      ]);
+      try {
+        const [readyResult, liveResult, metricsResult] = await Promise.allSettled([
+          api.obtenerHealthReady(signal),
+          api.obtenerHealthLive(signal),
+          api.obtenerMetrics(signal),
+        ]);
 
-      if (signal.aborted) return;
+        if (signal.aborted || solicitudId !== solicitudIdRef.current) {
+          return;
+        }
 
-      const ready = resolverResultadoSonda(readyResult, 'Error al consultar /health/ready');
-      const live = resolverResultadoSonda(liveResult, 'Error al consultar /health/live');
-      const metricsRes = resolverResultadoSonda(metricsResult, 'Error al consultar /metrics');
+        const ready = resolverResultadoSonda(readyResult, 'Error al consultar /health/ready');
+        const live = resolverResultadoSonda(liveResult, 'Error al consultar /health/live');
+        const metricsRes = resolverResultadoSonda(metricsResult, 'Error al consultar /metrics');
 
-      const metricas =
-        metricsRes.valor !== null
-          ? procesarMetricasPrometheus(parsePrometheusText(metricsRes.valor))
+        const metricas =
+          metricsRes.valor !== null
+            ? procesarMetricasPrometheus(parsePrometheusText(metricsRes.valor))
+            : null;
+        const liveness = aplicarFallbackRuntimeALiveness(live.valor, metricas);
+
+        const fallaronTodas =
+          readyResult.status === 'rejected' &&
+          liveResult.status === 'rejected' &&
+          metricsResult.status === 'rejected';
+
+        const errorGeneral = fallaronTodas
+          ? 'No fue posible sincronizar ninguna fuente de telemetría del servidor.'
           : null;
-      const liveness = aplicarFallbackRuntimeALiveness(live.valor, metricas);
+        const fechaSincronizacion = fallaronTodas ? null : new Date();
 
-      const fallaronTodas =
-        readyResult.status === 'rejected' &&
-        liveResult.status === 'rejected' &&
-        metricsResult.status === 'rejected';
-
-      const errorGeneral = fallaronTodas
-        ? 'No fue posible sincronizar ninguna fuente de telemetría del servidor.'
-        : null;
-      const fechaSincronizacion = fallaronTodas ? null : new Date();
-
-      setEstado((prev) => ({
-        ...prev,
-        cargando: false,
-        actualizando: false,
-        ultimaSincronizacion: fechaSincronizacion ?? prev.ultimaSincronizacion,
-        error: errorGeneral,
-        errorReadiness: ready.error,
-        errorLiveness: live.error,
-        errorMetrics: metricsRes.error,
-        readiness: ready.valor ?? prev.readiness,
-        liveness: liveness ?? prev.liveness,
-        metricas: metricas ?? prev.metricas,
-        estadoConexion: 'online',
-      }));
+        setEstado((prev) => ({
+          ...prev,
+          cargando: false,
+          actualizando: false,
+          ultimaSincronizacion: fechaSincronizacion ?? prev.ultimaSincronizacion,
+          error: errorGeneral,
+          errorReadiness: ready.error,
+          errorLiveness: live.error,
+          errorMetrics: metricsRes.error,
+          readiness: ready.valor ?? prev.readiness,
+          liveness: liveness ?? prev.liveness,
+          metricas: metricas ?? prev.metricas,
+          estadoConexion: 'online',
+        }));
+      } finally {
+        if (solicitudId === solicitudIdRef.current) {
+          enCursoRef.current = false;
+        }
+      }
     },
     [api]
   );
@@ -163,7 +180,7 @@ export function useObservability(options?: UseObservabilityOptions) {
   useEffect(() => {
     const handleOnline = () => {
       setEstadoConexion('online');
-      void sincronizar(false);
+      void sincronizar(false, true);
     };
     const handleOffline = () => {
       setEstadoConexion('offline');
@@ -181,7 +198,7 @@ export function useObservability(options?: UseObservabilityOptions) {
 
   // Ejecución inicial y polling
   useEffect(() => {
-    void sincronizar(true);
+    void sincronizar(true, false);
   }, [sincronizar]);
 
   useEffect(() => {
@@ -190,7 +207,7 @@ export function useObservability(options?: UseObservabilityOptions) {
     }
 
     const timer = setInterval(() => {
-      void sincronizar(false);
+      void sincronizar(false, false);
     }, intervaloRefresco);
 
     return () => {
@@ -204,6 +221,7 @@ export function useObservability(options?: UseObservabilityOptions) {
       if (abortControllerRef.current) {
         abortControllerRef.current.abort();
       }
+      enCursoRef.current = false;
     };
   }, []);
 
@@ -211,6 +229,6 @@ export function useObservability(options?: UseObservabilityOptions) {
     ...estado,
     intervaloRefresco,
     setIntervaloRefresco,
-    refrescar: () => sincronizar(false),
+    refrescar: () => sincronizar(false, true),
   };
 }

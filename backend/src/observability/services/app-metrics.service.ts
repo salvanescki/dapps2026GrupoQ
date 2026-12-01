@@ -239,6 +239,9 @@ export class AppMetricsService implements OnModuleInit {
   private inicializarMetricasTrading(): void {
     for (const tipo of Object.values(TipoOrdenMetrica)) {
       for (const mercado of Object.values(MercadoMetrica)) {
+        if (tipo === TipoOrdenMetrica.VENTA && mercado === MercadoMetrica.PRIMARIO) {
+          continue;
+        }
         for (const estado of Object.values(EstadoOrdenMetrica)) {
           this.ordersTotal.inc({ tipo, mercado, estado }, 0);
         }

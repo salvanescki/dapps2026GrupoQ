@@ -1,6 +1,6 @@
 import React from 'react';
 import { Link, useLocation } from 'react-router-dom';
-import { esRutaActiva } from '../../utils/navegacion';
+import { obtenerRutaActivaMasEspecifica } from '../../utils/navegacion';
 import type { NavbarProps } from '../../types/ui.types';
 
 export const Navbar: React.FC<NavbarProps> = ({
@@ -11,6 +11,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   brandLink = '/',
 }) => {
   const location = useLocation();
+  const rutaActiva = obtenerRutaActivaMasEspecifica(location.pathname, items);
 
   return (
     <nav className="app-navbar home-navbar" aria-label="Navegación principal">
@@ -25,7 +26,7 @@ export const Navbar: React.FC<NavbarProps> = ({
 
       <div className="app-navbar-actions">
         {items.map((item) => {
-          const activa = esRutaActiva(location.pathname, item.to);
+          const activa = rutaActiva === item.to;
           return (
             <Link
               key={item.to}
