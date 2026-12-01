@@ -117,14 +117,18 @@ export class AppMetricsService implements OnModuleInit {
   }
 
   public async runPreScrapeHooks(): Promise<void> {
-    for (const hook of this.preScrapeHooks) {
-      try {
-        await hook();
-      } catch (err: any) {
-        this.logger.warn(
-          `Fallo al ejecutar pre-scrape hook de observabilidad: ${err?.message ?? String(err)}`,
-        );
-      }
+    await Promise.all(
+      this.preScrapeHooks.map((hook) => this.ejecutarPreScrapeHookSeguro(hook)),
+    );
+  }
+
+  private async ejecutarPreScrapeHookSeguro(hook: PreScrapeHook): Promise<void> {
+    try {
+      await hook();
+    } catch (err: any) {
+      this.logger.warn(
+        `Fallo al ejecutar pre-scrape hook de observabilidad: ${err?.message ?? String(err)}`,
+      );
     }
   }
 
@@ -138,61 +142,86 @@ export class AppMetricsService implements OnModuleInit {
     input: SyncScrapingMetricsInput,
   ): void {
     try {
-      const estadosSincronizables: EstadoScrapingMetrica[] = [
-        EstadoScrapingMetrica.EXITOSO,
-        EstadoScrapingMetrica.PARCIAL,
-        EstadoScrapingMetrica.FALLIDO,
-        EstadoScrapingMetrica.RECUPERADA_ATASCO,
-      ];
-
-      for (const estado of estadosSincronizables) {
-        const dbCount = Math.max(0, input.contadoresPorEstado[estado] ?? 0);
-        const memCount = this.scrapingExecutionsInMemory.get(estado) ?? 0;
-        const delta = Math.max(0, dbCount - memCount);
-        if (delta > 0) {
-          this.scrapingExecutionsTotal.inc({ estado }, delta);
-          this.scrapingExecutionsInMemory.set(estado, memCount + delta);
-        }
-      }
-
-      for (const [liga, rawCount] of Object.entries(input.incidentesPorLiga)) {
-        const dbCount = Math.max(0, rawCount ?? 0);
-        const memCount = this.scrapingIncidentsInMemory.get(liga) ?? 0;
-        const delta = Math.max(0, dbCount - memCount);
-        if (delta > 0) {
-          this.scrapingIncidentsTotal.inc({ liga }, delta);
-          this.scrapingIncidentsInMemory.set(liga, memCount + delta);
-        }
-      }
-
-      if (
-        input.tieneEjecucionesPersistidas &&
-        input.resumenLigasUltimaEjecucion.length > 0
-      ) {
-        for (const item of input.resumenLigasUltimaEjecucion) {
-          this.setPlayerMatchRate(item.liga, item.tasaAsociacion);
-        }
-      }
-
-      for (const ejecucion of input.duracionesEjecucionesRecientes) {
-        if (
-          !ejecucion.ejecucionId ||
-          this.observedScrapingExecutionIds.has(ejecucion.ejecucionId)
-        ) {
-          continue;
-        }
-        for (const ligaItem of ejecucion.ligas) {
-          this.scrapingDuration.observe(
-            { liga: ligaItem.liga },
-            Math.max(0, ligaItem.duracionSegundos),
-          );
-        }
-        this.observedScrapingExecutionIds.add(ejecucion.ejecucionId);
-      }
+      this.sincronizarContadoresEstadoScraping(input.contadoresPorEstado);
+      this.sincronizarIncidentesScrapingPorLiga(input.incidentesPorLiga);
+      this.sincronizarTasasAsociacionRecientes(input);
+      this.sincronizarDuracionesScrapingRecientes(
+        input.duracionesEjecucionesRecientes,
+      );
     } catch (err: any) {
       this.logger.warn(
         `Fallo al sincronizar métricas de scraping desde persistencia: ${err?.message ?? String(err)}`,
       );
+    }
+  }
+
+  private sincronizarContadoresEstadoScraping(
+    contadoresPorEstado: Record<string, number>,
+  ): void {
+    const estadosSincronizables: EstadoScrapingMetrica[] = [
+      EstadoScrapingMetrica.EXITOSO,
+      EstadoScrapingMetrica.PARCIAL,
+      EstadoScrapingMetrica.FALLIDO,
+      EstadoScrapingMetrica.RECUPERADA_ATASCO,
+    ];
+
+    for (const estado of estadosSincronizables) {
+      const dbCount = Math.max(0, contadoresPorEstado[estado] ?? 0);
+      const memCount = this.scrapingExecutionsInMemory.get(estado) ?? 0;
+      const delta = Math.max(0, dbCount - memCount);
+      if (delta > 0) {
+        this.scrapingExecutionsTotal.inc({ estado }, delta);
+        this.scrapingExecutionsInMemory.set(estado, memCount + delta);
+      }
+    }
+  }
+
+  private sincronizarIncidentesScrapingPorLiga(
+    incidentesPorLiga: Record<string, number>,
+  ): void {
+    for (const [liga, rawCount] of Object.entries(incidentesPorLiga)) {
+      const dbCount = Math.max(0, rawCount ?? 0);
+      const memCount = this.scrapingIncidentsInMemory.get(liga) ?? 0;
+      const delta = Math.max(0, dbCount - memCount);
+      if (delta > 0) {
+        this.scrapingIncidentsTotal.inc({ liga }, delta);
+        this.scrapingIncidentsInMemory.set(liga, memCount + delta);
+      }
+    }
+  }
+
+  private sincronizarTasasAsociacionRecientes(
+    input: SyncScrapingMetricsInput,
+  ): void {
+    if (
+      !input.tieneEjecucionesPersistidas ||
+      input.resumenLigasUltimaEjecucion.length === 0
+    ) {
+      return;
+    }
+
+    for (const item of input.resumenLigasUltimaEjecucion) {
+      this.setPlayerMatchRate(item.liga, item.tasaAsociacion);
+    }
+  }
+
+  private sincronizarDuracionesScrapingRecientes(
+    duracionesEjecucionesRecientes: SyncScrapingMetricsInput['duracionesEjecucionesRecientes'],
+  ): void {
+    for (const ejecucion of duracionesEjecucionesRecientes) {
+      if (
+        !ejecucion.ejecucionId ||
+        this.observedScrapingExecutionIds.has(ejecucion.ejecucionId)
+      ) {
+        continue;
+      }
+      for (const ligaItem of ejecucion.ligas) {
+        this.scrapingDuration.observe(
+          { liga: ligaItem.liga },
+          Math.max(0, ligaItem.duracionSegundos),
+        );
+      }
+      this.observedScrapingExecutionIds.add(ejecucion.ejecucionId);
     }
   }
 

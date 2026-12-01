@@ -102,6 +102,273 @@ function mapearResumenEjecucion(
   };
 }
 
+interface MetricasVentanaSemanal {
+  ultimaRelevante: EjecucionScraping | null;
+  diasDesdeUltimaExitosa: number | null;
+  cicloVencido: boolean;
+  ultimaDentroVentana: boolean;
+  resumenProgramada: ResumenUltimaEjecucion | null;
+}
+
+function construirSaludProgramacion(
+  estado: EstadoSaludProgramacion,
+  diasDesdeUltimaExitosa: number | null,
+  ultimaEjecucionProgramada: ResumenUltimaEjecucion | null,
+  mensaje: string,
+): SaludProgramacionSemanal {
+  return {
+    estado,
+    cicloDias: CICLO_SEMANAL_DIAS,
+    toleranciaDias: TOLERANCIA_PROGRAMACION_DIAS,
+    umbralVencimientoDias: UMBRAL_VENCIMIENTO_DIAS,
+    diasDesdeUltimaExitosa,
+    ultimaEjecucionProgramada,
+    mensaje,
+  };
+}
+
+function calcularDiferenciaMs(
+  referencia: Date | null,
+  ahora: Date,
+): number | null {
+  return referencia ? Math.max(0, ahora.getTime() - referencia.getTime()) : null;
+}
+
+function obtenerFechaFinalizada(ejecucion: EjecucionScraping | null): Date | null {
+  if (!ejecucion || ejecucion.estado === 'en_progreso') {
+    return null;
+  }
+  return ejecucion.fin ?? ejecucion.inicio;
+}
+
+function obtenerPrefijoProgramada(ejecucion: EjecucionScraping): string {
+  return ejecucion.disparador === 'programado' ? 'programada ' : '';
+}
+
+function formatearDetalleLigasParcial(ejecucion: EjecucionScraping): string {
+  const ligasAfectadas = ejecucion.resumenLigas
+    .filter((l) => l.estado !== 'aprobada')
+    .map((l) => l.liga);
+  if (ligasAfectadas.length > 0) {
+    return ` (${ligasAfectadas.length} liga(s) afectada(s): ${ligasAfectadas.join(', ')})`;
+  }
+  return ' (cobertura global por debajo del umbral configurado)';
+}
+
+function acumularIncidentesDesdeResumenLigas(
+  resumenLigas: ResumenLigaEjecucion[],
+  incidentesPorLiga: Record<string, number>,
+): void {
+  for (const liga of resumenLigas) {
+    if (liga.incidentes > 0) {
+      incidentesPorLiga[liga.liga] =
+        (incidentesPorLiga[liga.liga] ?? 0) + liga.incidentes;
+    } else if (!(liga.liga in incidentesPorLiga)) {
+      incidentesPorLiga[liga.liga] = 0;
+    }
+  }
+}
+
+function acumularIncidentesGlobalesDetalle(
+  detalle: unknown[],
+  incidentesPorLiga: Record<string, number>,
+): void {
+  for (const rawItem of detalle) {
+    if (!rawItem || typeof rawItem !== 'object') {
+      continue;
+    }
+    const item = rawItem as EntradaLegadaDetalle;
+    if (
+      typeof item.mensaje === 'string' &&
+      (item.liga === 'GLOBAL' || item.liga === 'ALL')
+    ) {
+      incidentesPorLiga.GLOBAL = (incidentesPorLiga.GLOBAL ?? 0) + 1;
+    }
+  }
+}
+
+function normalizarClaveLigaIncidente(liga: unknown): string {
+  if (typeof liga !== 'string') {
+    return 'GLOBAL';
+  }
+  const normalizada = liga.trim();
+  if (normalizada.length === 0 || normalizada === 'ALL') {
+    return 'GLOBAL';
+  }
+  return normalizada;
+}
+
+function acumularIncidentesDesdeDetalleLegado(
+  detalle: unknown[],
+  incidentesPorLiga: Record<string, number>,
+): void {
+  for (const rawItem of detalle) {
+    if (!rawItem || typeof rawItem !== 'object') {
+      continue;
+    }
+    const item = rawItem as EntradaLegadaDetalle;
+    if (typeof item.mensaje !== 'string' || item.mensaje.trim().length === 0) {
+      continue;
+    }
+    const clave = normalizarClaveLigaIncidente(item.liga);
+    incidentesPorLiga[clave] = (incidentesPorLiga[clave] ?? 0) + 1;
+  }
+}
+
+function calcularMetricasVentanaSemanal(params: {
+  ultimaEjecucion: EjecucionScraping | null;
+  ultimaProgramada: EjecucionScraping | null;
+  ultimaExitosa: EjecucionScraping | null;
+  ejecucionesRecientesFinalizadas: EjecucionScraping[];
+  ahora: Date;
+}): MetricasVentanaSemanal {
+  const {
+    ultimaEjecucion,
+    ultimaProgramada,
+    ultimaExitosa,
+    ejecucionesRecientesFinalizadas,
+    ahora,
+  } = params;
+
+  const ultimaProgramadaFinalizada =
+    ultimaProgramada && ultimaProgramada.estado !== 'en_progreso'
+      ? ultimaProgramada
+      : ejecucionesRecientesFinalizadas.find(
+          (ej) => ej.disparador === 'programado',
+        ) ?? null;
+
+  const ultimaRelevante =
+    ultimaProgramadaFinalizada ??
+    ejecucionesRecientesFinalizadas[0] ??
+    ultimaProgramada ??
+    ultimaEjecucion;
+
+  const refExitosa = ultimaExitosa
+    ? ultimaExitosa.fin ?? ultimaExitosa.inicio
+    : null;
+  const diffExitosaMs = calcularDiferenciaMs(refExitosa, ahora);
+  const diasDesdeUltimaExitosa =
+    diffExitosaMs !== null
+      ? redondearDosDecimales(diffExitosaMs / MS_POR_DIA)
+      : null;
+
+  const umbralMs = UMBRAL_VENCIMIENTO_DIAS * MS_POR_DIA;
+  const vencidoPorExitosa = diffExitosaMs !== null && diffExitosaMs > umbralMs;
+
+  const diffUltimaFinalizadaMs = calcularDiferenciaMs(
+    obtenerFechaFinalizada(ultimaRelevante),
+    ahora,
+  );
+  const vencidoSinExitosa =
+    !ultimaExitosa &&
+    diffUltimaFinalizadaMs !== null &&
+    diffUltimaFinalizadaMs > umbralMs;
+
+  const cicloVencido = vencidoPorExitosa || vencidoSinExitosa;
+  const ultimaDentroVentana =
+    diffUltimaFinalizadaMs !== null && diffUltimaFinalizadaMs <= umbralMs;
+
+  const resumenProgramada = mapearResumenEjecucion(
+    ultimaProgramada ?? ultimaProgramadaFinalizada,
+  );
+
+  return {
+    ultimaRelevante,
+    diasDesdeUltimaExitosa,
+    cicloVencido,
+    ultimaDentroVentana,
+    resumenProgramada,
+  };
+}
+
+function evaluarEstadoCicloVencido(
+  metricas: MetricasVentanaSemanal,
+): SaludProgramacionSemanal {
+  const {
+    ultimaRelevante,
+    diasDesdeUltimaExitosa,
+    ultimaDentroVentana,
+    resumenProgramada,
+  } = metricas;
+
+  if (
+    ultimaDentroVentana &&
+    ultimaRelevante &&
+    (ultimaRelevante.estado === 'fallido' ||
+      ultimaRelevante.estado === 'recuperada_atasco')
+  ) {
+    return construirSaludProgramacion(
+      'fallido',
+      diasDesdeUltimaExitosa,
+      resumenProgramada,
+      `La última ejecución finalizó en estado '${ultimaRelevante.estado}' (${ultimaRelevante.errores} errores) y se superó el umbral semanal de ${UMBRAL_VENCIMIENTO_DIAS} días sin una corrida exitosa.`,
+    );
+  }
+
+  const detalleDias =
+    diasDesdeUltimaExitosa !== null
+      ? `transcurrieron ${diasDesdeUltimaExitosa} días desde la última ejecución exitosa`
+      : `se superaron los ${UMBRAL_VENCIMIENTO_DIAS} días sin ninguna ejecución exitosa`;
+
+  return construirSaludProgramacion(
+    'vencido',
+    diasDesdeUltimaExitosa,
+    resumenProgramada,
+    `La programación semanal está vencida: ${detalleDias} (umbral máximo: ${UMBRAL_VENCIMIENTO_DIAS} días).`,
+  );
+}
+
+function evaluarEstadoEjecucionActual(
+  metricas: MetricasVentanaSemanal,
+  ultimaExitosa: EjecucionScraping | null,
+): SaludProgramacionSemanal {
+  const { ultimaRelevante, diasDesdeUltimaExitosa, resumenProgramada } =
+    metricas;
+
+  if (
+    ultimaRelevante &&
+    (ultimaRelevante.estado === 'fallido' ||
+      ultimaRelevante.estado === 'recuperada_atasco')
+  ) {
+    const etiqueta =
+      ultimaRelevante.estado === 'recuperada_atasco'
+        ? 'recuperada por atasco'
+        : 'fallida';
+    return construirSaludProgramacion(
+      'fallido',
+      diasDesdeUltimaExitosa,
+      resumenProgramada,
+      `La última ejecución ${obtenerPrefijoProgramada(ultimaRelevante)}finalizó ${etiqueta} con ${ultimaRelevante.errores} error(es) registrado(s).`,
+    );
+  }
+
+  if (ultimaRelevante?.estado === 'parcial') {
+    const detalleLigas = formatearDetalleLigasParcial(ultimaRelevante);
+    return construirSaludProgramacion(
+      'degradado',
+      diasDesdeUltimaExitosa,
+      resumenProgramada,
+      `La última ejecución ${obtenerPrefijoProgramada(ultimaRelevante)}finalizó en estado parcial${detalleLigas}.`,
+    );
+  }
+
+  if (ultimaExitosa) {
+    return construirSaludProgramacion(
+      'al_dia',
+      diasDesdeUltimaExitosa,
+      resumenProgramada,
+      `Programación semanal al día: última ejecución exitosa hace ${diasDesdeUltimaExitosa} días (ventana máxima: ${UMBRAL_VENCIMIENTO_DIAS} días).`,
+    );
+  }
+
+  return construirSaludProgramacion(
+    'sin_ejecuciones',
+    null,
+    resumenProgramada,
+    'Existe una ejecución inicial en progreso; aún no se registran ejecuciones finalizadas.',
+  );
+}
+
 export class EvaluadorSaludIngestion {
   public static proyectarResumenLigas(
     ejecucion: EjecucionScraping | null,
@@ -169,43 +436,19 @@ export class EvaluadorSaludIngestion {
 
     for (const ejecucion of ejecucionesFinalizadas) {
       if (ejecucion.resumenLigas.length > 0) {
-        for (const liga of ejecucion.resumenLigas) {
-          if (liga.incidentes > 0) {
-            incidentesPorLiga[liga.liga] =
-              (incidentesPorLiga[liga.liga] ?? 0) + liga.incidentes;
-          } else if (!(liga.liga in incidentesPorLiga)) {
-            incidentesPorLiga[liga.liga] = 0;
-          }
-        }
-
-        for (const rawItem of ejecucion.detalle as unknown[]) {
-          if (!rawItem || typeof rawItem !== 'object') {
-            continue;
-          }
-          const item = rawItem as EntradaLegadaDetalle;
-          if (
-            typeof item.mensaje === 'string' &&
-            (item.liga === 'GLOBAL' || item.liga === 'ALL')
-          ) {
-            incidentesPorLiga.GLOBAL = (incidentesPorLiga.GLOBAL ?? 0) + 1;
-          }
-        }
+        acumularIncidentesDesdeResumenLigas(
+          ejecucion.resumenLigas,
+          incidentesPorLiga,
+        );
+        acumularIncidentesGlobalesDetalle(
+          ejecucion.detalle as unknown[],
+          incidentesPorLiga,
+        );
       } else {
-        for (const rawItem of ejecucion.detalle as unknown[]) {
-          if (!rawItem || typeof rawItem !== 'object') {
-            continue;
-          }
-          const item = rawItem as EntradaLegadaDetalle;
-          if (typeof item.mensaje === 'string' && item.mensaje.trim().length > 0) {
-            const clave =
-              typeof item.liga === 'string' && item.liga.trim().length > 0
-                ? item.liga === 'ALL'
-                  ? 'GLOBAL'
-                  : item.liga.trim()
-                : 'GLOBAL';
-            incidentesPorLiga[clave] = (incidentesPorLiga[clave] ?? 0) + 1;
-          }
-        }
+        acumularIncidentesDesdeDetalleLegado(
+          ejecucion.detalle as unknown[],
+          incidentesPorLiga,
+        );
       }
     }
 
@@ -228,160 +471,27 @@ export class EvaluadorSaludIngestion {
     } = params;
 
     if (!ultimaEjecucion && !ultimaProgramada) {
-      return {
-        estado: 'sin_ejecuciones',
-        cicloDias: CICLO_SEMANAL_DIAS,
-        toleranciaDias: TOLERANCIA_PROGRAMACION_DIAS,
-        umbralVencimientoDias: UMBRAL_VENCIMIENTO_DIAS,
-        diasDesdeUltimaExitosa: null,
-        ultimaEjecucionProgramada: null,
-        mensaje:
-          'Aún no existen ejecuciones registradas del pipeline de ingestión y scraping.',
-      };
+      return construirSaludProgramacion(
+        'sin_ejecuciones',
+        null,
+        null,
+        'Aún no existen ejecuciones registradas del pipeline de ingestión y scraping.',
+      );
     }
 
-    const ultimaProgramadaFinalizada =
-      ultimaProgramada && ultimaProgramada.estado !== 'en_progreso'
-        ? ultimaProgramada
-        : ejecucionesRecientesFinalizadas.find(
-            (ej) => ej.disparador === 'programado',
-          ) ?? null;
+    const metricas = calcularMetricasVentanaSemanal({
+      ultimaEjecucion,
+      ultimaProgramada,
+      ultimaExitosa,
+      ejecucionesRecientesFinalizadas,
+      ahora,
+    });
 
-    const ultimaRelevante =
-      ultimaProgramadaFinalizada ??
-      ejecucionesRecientesFinalizadas[0] ??
-      ultimaProgramada ??
-      ultimaEjecucion;
-
-    const refExitosa = ultimaExitosa
-      ? ultimaExitosa.fin ?? ultimaExitosa.inicio
-      : null;
-    const diffExitosaMs = refExitosa
-      ? Math.max(0, ahora.getTime() - refExitosa.getTime())
-      : null;
-    const diasDesdeUltimaExitosa =
-      diffExitosaMs !== null
-        ? redondearDosDecimales(diffExitosaMs / MS_POR_DIA)
-        : null;
-
-    const umbralMs = UMBRAL_VENCIMIENTO_DIAS * MS_POR_DIA;
-    const vencidoPorExitosa =
-      diffExitosaMs !== null && diffExitosaMs > umbralMs;
-
-    const refUltimaFinalizada =
-      ultimaRelevante && ultimaRelevante.estado !== 'en_progreso'
-        ? ultimaRelevante.fin ?? ultimaRelevante.inicio
-        : null;
-    const diffUltimaFinalizadaMs = refUltimaFinalizada
-      ? Math.max(0, ahora.getTime() - refUltimaFinalizada.getTime())
-      : null;
-    const vencidoSinExitosa =
-      !ultimaExitosa &&
-      diffUltimaFinalizadaMs !== null &&
-      diffUltimaFinalizadaMs > umbralMs;
-
-    const cicloVencido = vencidoPorExitosa || vencidoSinExitosa;
-    const ultimaDentroVentana =
-      diffUltimaFinalizadaMs !== null && diffUltimaFinalizadaMs <= umbralMs;
-
-    const resumenProgramada = mapearResumenEjecucion(
-      ultimaProgramada ?? ultimaProgramadaFinalizada,
-    );
-
-    if (cicloVencido) {
-      if (
-        ultimaDentroVentana &&
-        ultimaRelevante &&
-        (ultimaRelevante.estado === 'fallido' ||
-          ultimaRelevante.estado === 'recuperada_atasco')
-      ) {
-        return {
-          estado: 'fallido',
-          cicloDias: CICLO_SEMANAL_DIAS,
-          toleranciaDias: TOLERANCIA_PROGRAMACION_DIAS,
-          umbralVencimientoDias: UMBRAL_VENCIMIENTO_DIAS,
-          diasDesdeUltimaExitosa,
-          ultimaEjecucionProgramada: resumenProgramada,
-          mensaje: `La última ejecución finalizó en estado '${ultimaRelevante.estado}' (${ultimaRelevante.errores} errores) y se superó el umbral semanal de ${UMBRAL_VENCIMIENTO_DIAS} días sin una corrida exitosa.`,
-        };
-      }
-
-      const detalleDias =
-        diasDesdeUltimaExitosa !== null
-          ? `transcurrieron ${diasDesdeUltimaExitosa} días desde la última ejecución exitosa`
-          : `se superaron los ${UMBRAL_VENCIMIENTO_DIAS} días sin ninguna ejecución exitosa`;
-      return {
-        estado: 'vencido',
-        cicloDias: CICLO_SEMANAL_DIAS,
-        toleranciaDias: TOLERANCIA_PROGRAMACION_DIAS,
-        umbralVencimientoDias: UMBRAL_VENCIMIENTO_DIAS,
-        diasDesdeUltimaExitosa,
-        ultimaEjecucionProgramada: resumenProgramada,
-        mensaje: `La programación semanal está vencida: ${detalleDias} (umbral máximo: ${UMBRAL_VENCIMIENTO_DIAS} días).`,
-      };
+    if (metricas.cicloVencido) {
+      return evaluarEstadoCicloVencido(metricas);
     }
 
-    if (
-      ultimaRelevante &&
-      (ultimaRelevante.estado === 'fallido' ||
-        ultimaRelevante.estado === 'recuperada_atasco')
-    ) {
-      const etiqueta =
-        ultimaRelevante.estado === 'recuperada_atasco'
-          ? 'recuperada por atasco'
-          : 'fallida';
-      return {
-        estado: 'fallido',
-        cicloDias: CICLO_SEMANAL_DIAS,
-        toleranciaDias: TOLERANCIA_PROGRAMACION_DIAS,
-        umbralVencimientoDias: UMBRAL_VENCIMIENTO_DIAS,
-        diasDesdeUltimaExitosa,
-        ultimaEjecucionProgramada: resumenProgramada,
-        mensaje: `La última ejecución ${ultimaRelevante.disparador === 'programado' ? 'programada ' : ''}finalizó ${etiqueta} con ${ultimaRelevante.errores} error(es) registrado(s).`,
-      };
-    }
-
-    if (ultimaRelevante && ultimaRelevante.estado === 'parcial') {
-      const ligasAfectadas = ultimaRelevante.resumenLigas
-        .filter((l) => l.estado !== 'aprobada')
-        .map((l) => l.liga);
-      const detalleLigas =
-        ligasAfectadas.length > 0
-          ? ` (${ligasAfectadas.length} liga(s) afectada(s): ${ligasAfectadas.join(', ')})`
-          : ' (cobertura global por debajo del umbral configurado)';
-      return {
-        estado: 'degradado',
-        cicloDias: CICLO_SEMANAL_DIAS,
-        toleranciaDias: TOLERANCIA_PROGRAMACION_DIAS,
-        umbralVencimientoDias: UMBRAL_VENCIMIENTO_DIAS,
-        diasDesdeUltimaExitosa,
-        ultimaEjecucionProgramada: resumenProgramada,
-        mensaje: `La última ejecución ${ultimaRelevante.disparador === 'programado' ? 'programada ' : ''}finalizó en estado parcial${detalleLigas}.`,
-      };
-    }
-
-    if (ultimaExitosa) {
-      return {
-        estado: 'al_dia',
-        cicloDias: CICLO_SEMANAL_DIAS,
-        toleranciaDias: TOLERANCIA_PROGRAMACION_DIAS,
-        umbralVencimientoDias: UMBRAL_VENCIMIENTO_DIAS,
-        diasDesdeUltimaExitosa,
-        ultimaEjecucionProgramada: resumenProgramada,
-        mensaje: `Programación semanal al día: última ejecución exitosa hace ${diasDesdeUltimaExitosa} días (ventana máxima: ${UMBRAL_VENCIMIENTO_DIAS} días).`,
-      };
-    }
-
-    return {
-      estado: 'sin_ejecuciones',
-      cicloDias: CICLO_SEMANAL_DIAS,
-      toleranciaDias: TOLERANCIA_PROGRAMACION_DIAS,
-      umbralVencimientoDias: UMBRAL_VENCIMIENTO_DIAS,
-      diasDesdeUltimaExitosa: null,
-      ultimaEjecucionProgramada: resumenProgramada,
-      mensaje:
-        'Existe una ejecución inicial en progreso; aún no se registran ejecuciones finalizadas.',
-    };
+    return evaluarEstadoEjecucionActual(metricas, ultimaExitosa);
   }
 
   public static construirResumen(

@@ -8,6 +8,7 @@ import {
 import { Response } from 'express';
 import { ReglaDeNegocioException } from '../../domain/exceptions/regla-de-negocio.exception';
 import { sanitizarTexto } from '../../observability/utils/audit-sanitizer.util';
+import { formatearValorError } from '../utils/formatear-error.util';
 
 @Catch()
 export class HttpExceptionFilter implements ExceptionFilter {
@@ -38,7 +39,7 @@ export class HttpExceptionFilter implements ExceptionFilter {
               detalle !== null &&
               typeof detalle === 'object' &&
               'message' in (detalle as Record<string, unknown>)
-                ? String((detalle as Record<string, unknown>).message)
+                ? formatearValorError((detalle as Record<string, unknown>).message, 'down')
                 : 'down';
             return `${dependencia}: ${msg}`;
           })

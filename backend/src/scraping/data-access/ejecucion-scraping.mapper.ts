@@ -15,6 +15,20 @@ function normalizarFecha(valor: Date | string | null | undefined): Date | null {
   return Number.isNaN(fecha.getTime()) ? null : fecha;
 }
 
+function resolverUltimoLatido(
+  ultimoLatidoRaw: Date | null,
+  fin: Date | null,
+  inicio: Date,
+): Date {
+  if (ultimoLatidoRaw && ultimoLatidoRaw.getTime() >= inicio.getTime()) {
+    return ultimoLatidoRaw;
+  }
+  if (fin && fin.getTime() >= inicio.getTime()) {
+    return fin;
+  }
+  return inicio;
+}
+
 export class EjecucionScrapingMapper {
   public static toDomain(
     orm: EjecucionScrapingOrmEntity,
@@ -24,12 +38,7 @@ export class EjecucionScrapingMapper {
     const inicio = normalizarFecha(orm.inicio) ?? new Date();
     const fin = normalizarFecha(orm.fin);
     const ultimoLatidoRaw = normalizarFecha(orm.ultimoLatido);
-    const ultimoLatido =
-      ultimoLatidoRaw && ultimoLatidoRaw.getTime() >= inicio.getTime()
-        ? ultimoLatidoRaw
-        : fin && fin.getTime() >= inicio.getTime()
-          ? fin
-          : inicio;
+    const ultimoLatido = resolverUltimoLatido(ultimoLatidoRaw, fin, inicio);
 
     const disparador: DisparadorEjecucion =
       DISPARADORES_EJECUCION_VALIDOS.includes(orm.disparador)

@@ -172,7 +172,7 @@ export class EjecucionScraping {
   private readonly _detalle: ErrorScrapingDetalle[];
 
   private constructor(props: EjecucionScrapingProps) {
-    this._id = props.id !== undefined ? props.id : generarId();
+    this._id = props.id ?? generarId();
     this._inicio = props.inicio ?? new Date();
     this._fin = props.fin ?? null;
     this._disparador = props.disparador ?? 'manual';

@@ -362,6 +362,23 @@ export function procesarMetricasPrometheus(samples: PrometheusSample[]): Metrica
   };
 }
 
+function resolverIncidentesPorLiga(
+  resumenPersistido: ResumenIngestionApiResponse,
+  tieneResumenLigas: boolean,
+  baseIncidentesPorLiga?: Record<string, number>
+): Record<string, number> {
+  const incidentesPersistidos = resumenPersistido.incidentesPorLiga ?? {};
+  if (Object.keys(incidentesPersistidos).length > 0) {
+    return { ...incidentesPersistidos };
+  }
+  if (tieneResumenLigas) {
+    return Object.fromEntries(
+      resumenPersistido.resumenLigas.map((item) => [item.liga, item.incidentes])
+    );
+  }
+  return { ...baseIncidentesPorLiga };
+}
+
 export function fusionarMetricasIngestion(
   ingestionPrometheus: MetricaDeIngestion | null,
   resumenPersistido: ResumenIngestionApiResponse | null
@@ -395,15 +412,11 @@ export function fusionarMetricasIngestion(
       )
     : { ...base.tasaAsociacionPorLiga };
 
-  const incidentesPersistidos = resumenPersistido.incidentesPorLiga ?? {};
-  const incidentesPorLiga: Record<string, number> =
-    Object.keys(incidentesPersistidos).length > 0
-      ? { ...incidentesPersistidos }
-      : tieneResumenLigas
-        ? Object.fromEntries(
-            resumenPersistido.resumenLigas.map((item) => [item.liga, item.incidentes])
-          )
-        : { ...(base.incidentesPorLiga ?? {}) };
+  const incidentesPorLiga = resolverIncidentesPorLiga(
+    resumenPersistido,
+    tieneResumenLigas,
+    base.incidentesPorLiga
+  );
 
   return {
     ejecucionesExitosas: resumenPersistido.contadores.exitosas,

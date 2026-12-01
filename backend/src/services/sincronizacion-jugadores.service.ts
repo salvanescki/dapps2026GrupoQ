@@ -78,6 +78,12 @@ function obtenerMensajeError(error: unknown): string {
   return typeof error === 'string' ? error : JSON.stringify(error);
 }
 
+function formatearDetalleLigasFallidas(
+  ligasFallidas: LigaSincronizacionFallida[],
+): string {
+  return ligasFallidas.map((f) => `${f.codigo} (${f.mensaje})`).join('; ');
+}
+
 @Injectable()
 export class SincronizacionJugadoresService {
   private readonly logger = new Logger(SincronizacionJugadoresService.name);
@@ -158,9 +164,7 @@ export class SincronizacionJugadoresService {
     }
 
     if (ligasExitosas.length === 0) {
-      const detalleFallos = ligasFallidas
-        .map((f) => `${f.codigo} (${f.mensaje})`)
-        .join('; ');
+      const detalleFallos = formatearDetalleLigasFallidas(ligasFallidas);
       throw new Error(
         `Sincronización de jugadores fallida en todas las ligas (${ligasFallidas.length}/${LIGAS_DEFINIDAS.length}): ${detalleFallos}`,
       );
@@ -170,8 +174,9 @@ export class SincronizacionJugadoresService {
       ligasFallidas.length > 0 ? 'parcial' : 'exitoso';
 
     if (estado === 'parcial') {
+      const detalleFallidas = formatearDetalleLigasFallidas(ligasFallidas);
       this.logger.warn(
-        `Sincronización completada en estado PARCIAL. Exitosas: ${ligasExitosas.join(', ')}. Fallidas: ${ligasFallidas.map((f) => `${f.codigo} (${f.mensaje})`).join('; ')}`,
+        `Sincronización completada en estado PARCIAL. Exitosas: ${ligasExitosas.join(', ')}. Fallidas: ${detalleFallidas}`,
       );
     } else {
       this.logger.log(
