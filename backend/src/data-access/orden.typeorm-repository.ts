@@ -100,4 +100,29 @@ export class OrdenTypeOrmRepository implements IOrdenRepository {
     );
     return Number(res[0]?.total || 0);
   }
+
+  public async obtenerTotalesVentaSecundariaPorJugadores(
+    jugadorIds: string[],
+    transactionalEntityManager?: EntityManager,
+  ): Promise<Map<string, number>> {
+    const resultado = new Map<string, number>();
+    if (!jugadorIds || jugadorIds.length === 0) {
+      return resultado;
+    }
+
+    const manager = transactionalEntityManager || this.ormRepository.manager;
+    const rows = await manager.query(
+      `SELECT jugador_id, COALESCE(SUM(cantidad_restante), 0) AS total_secundario
+       FROM ordenes
+       WHERE tipo = 'VENTA' AND estado IN ('PENDIENTE', 'PARCIAL') AND jugador_id = ANY($1)
+       GROUP BY jugador_id`,
+      [jugadorIds],
+    );
+
+    for (const row of rows) {
+      resultado.set(row.jugador_id, Number(row.total_secundario));
+    }
+
+    return resultado;
+  }
 }

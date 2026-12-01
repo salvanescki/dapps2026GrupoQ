@@ -24,4 +24,9 @@ export interface IBalanceTokenRepository {
   listarPorUsuario(usuarioId: string): Promise<BalanceToken[]>;
 
   obtenerSuministroTotalPorJugador(jugadorId: string): Promise<number>;
+
+  obtenerBalancesDisponiblesPorJugadores(
+    usuarioId: string,
+    jugadorIds: string[],
+  ): Promise<Map<string, number>>;
 }

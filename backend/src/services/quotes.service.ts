@@ -24,6 +24,14 @@ import {
   UsuarioRepository,
   USUARIO_REPOSITORY,
 } from '../domain/usuario.repository.interface';
+import {
+  IBalanceTokenRepository,
+  BALANCE_TOKEN_REPOSITORY,
+} from '../domain/balance-token.repository.interface';
+import {
+  IOrdenRepository,
+  ORDEN_REPOSITORY,
+} from '../domain/orden.repository.interface';
 import { MarketplaceCacheService } from './marketplace-cache.service';
 import { TokensService } from './tokens.service';
 import { EstrategiaGlobal } from '../domain/strategies/estrategia-global.strategy';
@@ -42,6 +50,19 @@ import {
 } from '../controllers/dto/configuracion-estrategia.dto';
 import { ResumenRecalculoDto } from '../controllers/dto/recalculo-cotizaciones.dto';
 import { EstrategiaId } from '../domain/configuracion-mercado.entity';
+
+export interface ElementoRankingBase {
+  posicionRanking: number;
+  jugadorId: string;
+  nombre: string;
+  posicion: string;
+  equipoNombre: string;
+  score: number;
+  cotizacionActual: number;
+  variacionPorcentual: number;
+  estrategiaId: string;
+  estrategiaVersion: string;
+}
 
 @Injectable()
 export class QuotesService {
@@ -69,6 +90,12 @@ export class QuotesService {
     private readonly cacheService: MarketplaceCacheService,
     private readonly tokensService: TokensService,
     @Optional() private readonly metricsService?: AppMetricsService,
+    @Optional()
+    @Inject(BALANCE_TOKEN_REPOSITORY)
+    private readonly balanceTokenRepo?: IBalanceTokenRepository,
+    @Optional()
+    @Inject(ORDEN_REPOSITORY)
+    private readonly ordenRepo?: IOrdenRepository,
   ) {
     const global = new EstrategiaGlobal();
     const posicional = new EstrategiaPosicional();
@@ -205,108 +232,166 @@ export class QuotesService {
     limite: number = 20,
     posicion?: PosicionJugador,
   ): Promise<JugadorRankingDto[]> {
-    const cacheKey = `${limite}:${posicion || 'TODOS'}`;
-    const enCache = await this.cacheService.obtenerRanking<JugadorRankingDto[]>(
-      cacheKey,
-    );
-    if (enCache) {
-      return enCache;
+    const limiteBruto = Number.isFinite(limite) ? Math.trunc(limite) : 20;
+    const limiteNormalizado = Math.min(Math.max(limiteBruto, 1), 100);
+    const cacheClave = posicion || 'TODOS';
+
+    const topBase =
+      await this.cacheService.obtenerOCalcularRanking<ElementoRankingBase[]>(
+        cacheClave,
+        () => this.calcularTop100Base(posicion),
+      );
+
+    if (!topBase || topBase.length === 0) {
+      return [];
     }
 
+    const topRecortado = topBase.slice(0, limiteNormalizado);
+    return this.hidratarTokensDisponibles(topRecortado);
+  }
+
+  private async calcularTop100Base(
+    posicion?: PosicionJugador,
+  ): Promise<ElementoRankingBase[]> {
     const jugadoresActivos = await this.jugadorRepo.listarActivos();
     if (!jugadoresActivos || jugadoresActivos.length === 0) {
       return [];
     }
 
-    let filtrados = jugadoresActivos;
-    if (posicion) {
-      filtrados = jugadoresActivos.filter((j) => j.posicion === posicion);
+    const filtrados = posicion
+      ? jugadoresActivos.filter((j) => j.posicion === posicion)
+      : jugadoresActivos;
+
+    if (filtrados.length === 0) {
+      return [];
     }
 
+    const configuracion = await this.configRepo.obtenerConfiguracion();
     const jugadorIds = filtrados.map((j) => j.id);
     const ultimasCotizaciones =
-      await this.cotizacionRepo.obtenerUltimasPorJugadores(jugadorIds);
-
-    // Obtener tenencias del ADMIN y órdenes de venta secundarias para calcular tokensDisponibles
-    const admin = await this.usuarioRepo.buscarAdmin();
-    const adminBalancesMap = new Map<string, number>();
-
-    if (admin) {
-      const adminBalancesRaw = await this.dataSource.query(
-        `SELECT jugador_id, cantidad_disponible FROM balances_tokens WHERE usuario_id = $1`,
-        [admin.id],
+      await this.cotizacionRepo.obtenerUltimasPorJugadores(
+        jugadorIds,
+        configuracion.estrategiaActivaId,
       );
-      for (const row of adminBalancesRaw) {
-        adminBalancesMap.set(row.jugador_id, Number(row.cantidad_disponible));
-      }
-    }
 
-    // Órdenes de venta activas en mercado secundario
-    const ordenesSecundariasRaw = await this.dataSource.query(
-      `SELECT jugador_id, COALESCE(SUM(cantidad_restante), 0) AS total_secundario
-       FROM ordenes
-       WHERE tipo = 'VENTA' AND estado IN ('PENDIENTE', 'PARCIAL')
-       GROUP BY jugador_id`,
-    );
-    const secundariasMap = new Map<string, number>();
-    for (const row of ordenesSecundariasRaw) {
-      secundariasMap.set(row.jugador_id, Number(row.total_secundario));
-    }
-
-    // Mapear jugadores con sus cotizaciones
     const filtradosConCotizacion = filtrados.filter((j) =>
       ultimasCotizaciones.has(j.id),
     );
-    const rankingItems = await Promise.all(
-      filtradosConCotizacion.map(async (jugador) => {
-        const cotizacion = ultimasCotizaciones.get(jugador.id)!;
-        const variacionInfo = await this.cotizacionRepo.obtenerVariacion(
-          jugador.id,
-        );
-        const variacionPorcentual = variacionInfo?.variacionPorcentual ?? 0.0;
-
-        const disponiblePrimario = adminBalancesMap.get(jugador.id) ?? 0;
-        const disponibleSecundario = secundariasMap.get(jugador.id) ?? 0;
-        const tokensDisponibles = disponiblePrimario + disponibleSecundario;
-
-        return {
-          jugador,
-          cotizacion,
-          variacionPorcentual,
-          tokensDisponibles,
-        };
-      }),
-    );
+    if (filtradosConCotizacion.length === 0) {
+      return [];
+    }
 
     // Ordenar descendentemente por cotizacion.valor DESC, luego cotizacion.score DESC, luego nombre ASC
-    rankingItems.sort((a, b) => {
-      if (b.cotizacion.valor !== a.cotizacion.valor) {
-        return b.cotizacion.valor - a.cotizacion.valor;
+    filtradosConCotizacion.sort((a, b) => {
+      const cotA = ultimasCotizaciones.get(a.id)!;
+      const cotB = ultimasCotizaciones.get(b.id)!;
+      if (cotB.valor !== cotA.valor) {
+        return cotB.valor - cotA.valor;
       }
-      if (b.cotizacion.score !== a.cotizacion.score) {
-        return b.cotizacion.score - a.cotizacion.score;
+      if (cotB.score !== cotA.score) {
+        return cotB.score - cotA.score;
       }
-      return a.jugador.nombre.localeCompare(b.jugador.nombre);
+      return a.nombre.localeCompare(b.nombre, 'es');
     });
 
-    const itemsTop = rankingItems.slice(0, Math.min(Math.max(limite, 1), 100));
+    const top100Jugadores = filtradosConCotizacion.slice(0, 100);
+    const top100Ids = top100Jugadores.map((j) => j.id);
+    const variacionesMap =
+      await this.cotizacionRepo.obtenerVariacionesPorJugadores(top100Ids);
 
-    const resultado: JugadorRankingDto[] = itemsTop.map((item, index) => ({
-      posicionRanking: index + 1,
-      jugadorId: item.jugador.id,
-      nombre: item.jugador.nombre,
-      posicion: item.jugador.posicion,
-      equipoNombre: item.jugador.equipo?.nombre || 'Equipo Desconocido',
-      score: item.cotizacion.score,
-      cotizacionActual: item.cotizacion.valor,
-      variacionPorcentual: item.variacionPorcentual,
-      estrategiaId: item.cotizacion.estrategiaId,
-      estrategiaVersion: item.cotizacion.estrategiaVersion,
-      tokensDisponibles: item.tokensDisponibles,
-    }));
+    return top100Jugadores.map((jugador, index) => {
+      const cotizacion = ultimasCotizaciones.get(jugador.id)!;
+      return {
+        posicionRanking: index + 1,
+        jugadorId: jugador.id,
+        nombre: jugador.nombre,
+        posicion: jugador.posicion,
+        equipoNombre: jugador.equipo?.nombre || 'Equipo Desconocido',
+        score: cotizacion.score,
+        cotizacionActual: cotizacion.valor,
+        variacionPorcentual: variacionesMap.get(jugador.id) ?? 0.0,
+        estrategiaId: cotizacion.estrategiaId,
+        estrategiaVersion: cotizacion.estrategiaVersion,
+      };
+    });
+  }
 
-    await this.cacheService.guardarRanking(cacheKey, resultado);
-    return resultado;
+  private async hidratarTokensDisponibles(
+    topRecortado: ElementoRankingBase[],
+  ): Promise<JugadorRankingDto[]> {
+    const jugadorIds = topRecortado.map((item) => item.jugadorId);
+    let adminBalancesMap = new Map<string, number>();
+    let secundariasMap = new Map<string, number>();
+
+    if (jugadorIds.length > 0) {
+      try {
+        const [adminBalances, secundarias] = await Promise.all([
+          this.obtenerBalancesPrimariosPorJugadores(jugadorIds),
+          this.obtenerTotalesSecundariosPorJugadores(jugadorIds),
+        ]);
+        adminBalancesMap = adminBalances;
+        secundariasMap = secundarias;
+      } catch (err) {
+        this.logger.warn(
+          `Degradación controlada al consultar liquidez en tiempo real del ranking: ${(err as Error).message}`,
+        );
+      }
+    }
+
+    return topRecortado.map((item) => {
+      const disponiblePrimario = adminBalancesMap.get(item.jugadorId) ?? 0;
+      const disponibleSecundario = secundariasMap.get(item.jugadorId) ?? 0;
+      return {
+        ...item,
+        tokensDisponibles: disponiblePrimario + disponibleSecundario,
+      };
+    });
+  }
+
+  private async obtenerBalancesPrimariosPorJugadores(
+    jugadorIds: string[],
+  ): Promise<Map<string, number>> {
+    const admin = await this.usuarioRepo.buscarAdmin();
+    if (!admin) {
+      return new Map<string, number>();
+    }
+    if (this.balanceTokenRepo) {
+      return this.balanceTokenRepo.obtenerBalancesDisponiblesPorJugadores(
+        admin.id,
+        jugadorIds,
+      );
+    }
+    const adminBalancesRaw = await this.dataSource.query(
+      `SELECT jugador_id, cantidad_disponible FROM balances_tokens WHERE usuario_id = $1 AND jugador_id = ANY($2)`,
+      [admin.id, jugadorIds],
+    );
+    const map = new Map<string, number>();
+    for (const row of adminBalancesRaw) {
+      map.set(row.jugador_id, Number(row.cantidad_disponible));
+    }
+    return map;
+  }
+
+  private async obtenerTotalesSecundariosPorJugadores(
+    jugadorIds: string[],
+  ): Promise<Map<string, number>> {
+    if (this.ordenRepo) {
+      return this.ordenRepo.obtenerTotalesVentaSecundariaPorJugadores(
+        jugadorIds,
+      );
+    }
+    const ordenesSecundariasRaw = await this.dataSource.query(
+      `SELECT jugador_id, COALESCE(SUM(cantidad_restante), 0) AS total_secundario
+       FROM ordenes
+       WHERE tipo = 'VENTA' AND estado IN ('PENDIENTE', 'PARCIAL') AND jugador_id = ANY($1)
+       GROUP BY jugador_id`,
+      [jugadorIds],
+    );
+    const map = new Map<string, number>();
+    for (const row of ordenesSecundariasRaw) {
+      map.set(row.jugador_id, Number(row.total_secundario));
+    }
+    return map;
   }
 
   @AuditarOperacion({

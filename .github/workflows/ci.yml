@@ -33,6 +33,8 @@ jobs:
         run: npm run test:arch
 
       - name: Run tests with coverage and enforce threshold (lines/branches/functions/statements >= 75%)
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
         run: npm run test:cov -- --runInBand --testTimeout=60000
 
       - name: Build

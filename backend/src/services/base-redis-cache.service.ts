@@ -7,6 +7,10 @@ export abstract class BaseRedisCacheService implements OnModuleDestroy {
   protected readonly logger: Logger;
   protected readonly redisClient: Redis | null = null;
   protected readonly dominio: 'marketplace' | 'scraping';
+  protected readonly commandTimeoutMs = Number.parseInt(
+    process.env.REDIS_COMMAND_TIMEOUT_MS || '500',
+    10,
+  );
 
   protected constructor(
     loggerContext: string,
@@ -41,6 +45,7 @@ export abstract class BaseRedisCacheService implements OnModuleDestroy {
         lazyConnect: true,
         maxRetriesPerRequest: 1,
         connectTimeout: 2000,
+        commandTimeout: this.commandTimeoutMs,
       });
     }
     return new Redis({
@@ -49,7 +54,32 @@ export abstract class BaseRedisCacheService implements OnModuleDestroy {
       lazyConnect: true,
       maxRetriesPerRequest: 1,
       connectTimeout: 2000,
+      commandTimeout: this.commandTimeoutMs,
     });
+  }
+
+  protected async ejecutarConTimeout<T>(
+    operacion: Promise<T>,
+    timeoutMs: number = this.commandTimeoutMs,
+  ): Promise<T> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        operacion,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error(`Timeout de comando Redis (${timeoutMs} ms)`));
+          }, timeoutMs);
+          if (typeof timer.unref === 'function') {
+            timer.unref();
+          }
+        }),
+      ]);
+    } finally {
+      if (timer) {
+        clearTimeout(timer);
+      }
+    }
   }
 
   public async onModuleDestroy(): Promise<void> {
@@ -72,7 +102,9 @@ export abstract class BaseRedisCacheService implements OnModuleDestroy {
       return;
     }
     try {
-      await this.redisClient.setex(key, ttlSegundos, JSON.stringify(datos));
+      await this.ejecutarConTimeout(
+        this.redisClient.setex(key, ttlSegundos, JSON.stringify(datos)),
+      );
     } catch (err) {
       this.metricsService?.recordCacheFallback(this.dominio);
       this.logger.warn(
@@ -90,7 +122,7 @@ export abstract class BaseRedisCacheService implements OnModuleDestroy {
       return null;
     }
     try {
-      const data = await this.redisClient.get(key);
+      const data = await this.ejecutarConTimeout(this.redisClient.get(key));
       if (!data) {
         this.metricsService?.recordCacheRequest(this.dominio, 'miss');
         return null;
@@ -115,9 +147,9 @@ export abstract class BaseRedisCacheService implements OnModuleDestroy {
       return;
     }
     try {
-      const keys = await this.redisClient.keys(patron);
+      const keys = await this.ejecutarConTimeout(this.redisClient.keys(patron));
       if (keys && keys.length > 0) {
-        await this.redisClient.del(...keys);
+        await this.ejecutarConTimeout(this.redisClient.del(...keys));
       }
     } catch (err) {
       this.metricsService?.recordCacheFallback(this.dominio);
